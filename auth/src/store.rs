@@ -1,0 +1,425 @@
+use fogat_protocol::names;
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+
+/// Days a freed name waits for its owner, so nobody else can receive its players.
+const HOLD: u64 = 14 * 86400;
+/// Time without use after which a name with no account is free again.
+const UNUSED: u64 = 120 * 86400;
+/// The same with an account, which is there to keep them.
+const UNUSED_ACCOUNT: u64 = 365 * 86400;
+/// How long another device has to approve a new one.
+pub const APPROVAL: u64 = 600;
+const DEVICES: i64 = 10;
+
+#[derive(Debug)]
+pub enum Problem {
+    Name(names::Problem),
+    Taken,
+    Limit,
+    NotYours,
+    /// The username exists.
+    User,
+    /// Already in an account.
+    Linked,
+    NoAccount,
+    /// This PC's names and the account's are more than allowed.
+    Merge,
+    Devices,
+    Database(rusqlite::Error),
+}
+
+impl From<rusqlite::Error> for Problem {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Database(e)
+    }
+}
+
+/// Requests made after this moment can still be approved.
+fn still_valid(now: u64) -> i64 {
+    now as i64 - APPROVAL as i64
+}
+
+type Done<T = ()> = Result<T, Problem>;
+
+#[derive(serde::Serialize)]
+pub struct Device {
+    pub id: String,
+    pub label: String,
+    pub added: u64,
+}
+
+#[derive(serde::Serialize)]
+pub struct Waiting {
+    pub id: String,
+    pub label: String,
+    pub number: String,
+}
+
+#[derive(serde::Serialize)]
+pub struct Account {
+    pub username: String,
+    pub devices: Vec<Device>,
+    pub codes: i64,
+    pub waiting: Vec<Waiting>,
+}
+
+pub struct Store(Connection);
+
+fn account_of(c: &Connection, device: &str) -> Done<Option<i64>> {
+    Ok(c.query_row("SELECT account FROM devices WHERE device = ?1", [device], |r| r.get(0)).optional()?)
+}
+
+/// Names belong to the account, or to the PC while it has none.
+fn owner(c: &Connection, device: &str) -> Done<String> {
+    Ok(account_of(c, device)?.map_or_else(|| format!("d:{device}"), |a| format!("a:{a}")))
+}
+
+fn count(c: &Connection, owner: &str) -> Done<usize> {
+    let n: i64 = c.query_row("SELECT count(*) FROM names WHERE owner = ?1 AND freed IS NULL", [owner], |r| r.get(0))?;
+    Ok(n as usize)
+}
+
+fn free(c: &Connection, owner: &str, name: &str, now: u64) -> Done {
+    let n = c.execute(
+        "UPDATE names SET freed = ?3 WHERE name = ?1 AND owner = ?2 AND freed IS NULL",
+        params![name, owner, now as i64],
+    )?;
+    if n == 0 { Err(Problem::NotYours) } else { Ok(()) }
+}
+
+/// Puts a PC in an account, with the names it had.
+fn link(t: &Transaction, account: i64, device: &str, label: &str, now: u64) -> Done {
+    match account_of(t, device)? {
+        Some(a) if a == account => return Ok(()),
+        Some(_) => return Err(Problem::Linked),
+        None => {}
+    }
+    let used: i64 = t.query_row("SELECT count(*) FROM devices WHERE account = ?1", [account], |r| r.get(0))?;
+    if used >= DEVICES {
+        return Err(Problem::Devices);
+    }
+    let (from, to) = (format!("d:{device}"), format!("a:{account}"));
+    if count(t, &from)? + count(t, &to)? > names::PER_DEVICE {
+        return Err(Problem::Merge);
+    }
+    t.execute("UPDATE names SET owner = ?2 WHERE owner = ?1", [from, to])?;
+    t.execute("INSERT INTO devices VALUES (?1, ?2, ?3, ?4)", params![device, account, label, now as i64])?;
+    t.execute("DELETE FROM approvals WHERE device = ?1", [device])?;
+    Ok(())
+}
+
+fn put_codes(t: &Transaction, account: i64, codes: &[Vec<u8>]) -> Done {
+    t.execute("DELETE FROM codes WHERE account = ?1", [account])?;
+    for c in codes {
+        t.execute("INSERT INTO codes VALUES (?1, ?2)", params![account, c])?;
+    }
+    Ok(())
+}
+
+impl Store {
+    pub fn open(path: &str) -> rusqlite::Result<Self> {
+        let c = Connection::open(path)?;
+        c.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;
+             CREATE TABLE IF NOT EXISTS names (
+                 name TEXT PRIMARY KEY,
+                 owner TEXT NOT NULL,
+                 region TEXT NOT NULL,
+                 used INTEGER NOT NULL,
+                 freed INTEGER
+             ) STRICT;
+             CREATE INDEX IF NOT EXISTS names_owner ON names (owner);
+             CREATE TABLE IF NOT EXISTS accounts (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 username TEXT NOT NULL UNIQUE,
+                 password TEXT NOT NULL
+             ) STRICT;
+             CREATE TABLE IF NOT EXISTS devices (
+                 device TEXT PRIMARY KEY,
+                 account INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+                 label TEXT NOT NULL,
+                 added INTEGER NOT NULL
+             ) STRICT;
+             CREATE INDEX IF NOT EXISTS devices_account ON devices (account);
+             CREATE TABLE IF NOT EXISTS codes (
+                 account INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+                 digest BLOB NOT NULL
+             ) STRICT;
+             CREATE TABLE IF NOT EXISTS approvals (
+                 device TEXT PRIMARY KEY,
+                 account INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+                 id TEXT NOT NULL,
+                 number TEXT NOT NULL,
+                 label TEXT NOT NULL,
+                 password TEXT NOT NULL,
+                 asked INTEGER NOT NULL
+             ) STRICT;",
+        )?;
+        Ok(Self(c))
+    }
+
+    /// The names this PC may use. Asking counts as using them.
+    pub fn of(&self, device: &str, now: u64) -> Done<Vec<(String, String)>> {
+        let owner = owner(&self.0, device)?;
+        self.0.execute("UPDATE names SET used = ?2 WHERE owner = ?1 AND freed IS NULL", params![owner, now as i64])?;
+        let mut q = self.0.prepare("SELECT name, region FROM names WHERE owner = ?1 AND freed IS NULL ORDER BY name")?;
+        let rows = q.query_map([owner], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn claim(&mut self, device: &str, name: &str, region: &str, instead_of: Option<&str>, now: u64) -> Done {
+        names::check(name).map_err(Problem::Name)?;
+        let t = self.0.transaction()?;
+        let me = owner(&t, device)?;
+        if let Some(old) = instead_of.filter(|o| *o != name) {
+            free(&t, &me, old, now)?;
+        }
+        let holder: Option<(String, i64, Option<i64>)> = t
+            .query_row("SELECT owner, used, freed FROM names WHERE name = ?1", [name], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?;
+        if let Some((other, used, freed)) = holder {
+            let unused = if other.starts_with("a:") { UNUSED_ACCOUNT } else { UNUSED };
+            let waiting = freed.map_or(now < used as u64 + unused, |f| now < f as u64 + HOLD);
+            if other != me && waiting {
+                return Err(Problem::Taken);
+            }
+        }
+        t.execute(
+            "INSERT OR REPLACE INTO names (name, owner, region, used, freed) VALUES (?1, ?2, ?3, ?4, NULL)",
+            params![name, me, region, now as i64],
+        )?;
+        if count(&t, &me)? > names::PER_DEVICE {
+            return Err(Problem::Limit); // the transaction is undone
+        }
+        Ok(t.commit()?)
+    }
+
+    pub fn release(&mut self, device: &str, name: &str, now: u64) -> Done {
+        free(&self.0, &owner(&self.0, device)?, name, now)
+    }
+
+    pub fn account(&self, device: &str, now: u64) -> Done<Option<Account>> {
+        let Some(id) = account_of(&self.0, device)? else { return Ok(None) };
+        let username = self.0.query_row("SELECT username FROM accounts WHERE id = ?1", [id], |r| r.get(0))?;
+        let codes = self.0.query_row("SELECT count(*) FROM codes WHERE account = ?1", [id], |r| r.get(0))?;
+        let mut q = self.0.prepare("SELECT device, label, added FROM devices WHERE account = ?1 ORDER BY added")?;
+        let devices = q
+            .query_map([id], |r| Ok(Device { id: r.get(0)?, label: r.get(1)?, added: r.get::<_, i64>(2)? as u64 }))?
+            .collect::<Result<_, _>>()?;
+        let mut q = self.0.prepare("SELECT id, label, number FROM approvals WHERE account = ?1 AND asked > ?2")?;
+        let since = still_valid(now);
+        let waiting = q
+            .query_map(params![id, since], |r| Ok(Waiting { id: r.get(0)?, label: r.get(1)?, number: r.get(2)? }))?
+            .collect::<Result<_, _>>()?;
+        Ok(Some(Account { username, devices, codes, waiting }))
+    }
+
+    pub fn password_of(&self, username: &str) -> Done<Option<String>> {
+        Ok(self.0.query_row("SELECT password FROM accounts WHERE username = ?1", [username], |r| r.get(0)).optional()?)
+    }
+
+    fn id_of(t: &Connection, username: &str) -> Done<i64> {
+        t.query_row("SELECT id FROM accounts WHERE username = ?1", [username], |r| r.get(0))
+            .optional()?
+            .ok_or(Problem::NoAccount)
+    }
+
+    pub fn register(&mut self, device: &str, label: &str, username: &str, hash: &str, codes: &[Vec<u8>], now: u64) -> Done {
+        let t = self.0.transaction()?;
+        let new = t.execute("INSERT OR IGNORE INTO accounts (username, password) VALUES (?1, ?2)", [username, hash])?;
+        if new == 0 {
+            return Err(Problem::User);
+        }
+        let id = t.last_insert_rowid();
+        link(&t, id, device, label, now)?;
+        put_codes(&t, id, codes)?;
+        Ok(t.commit()?)
+    }
+
+    /// After the password has been checked.
+    pub fn login(&mut self, device: &str, label: &str, username: &str, now: u64) -> Done {
+        let t = self.0.transaction()?;
+        link(&t, Self::id_of(&t, username)?, device, label, now)?;
+        Ok(t.commit()?)
+    }
+
+    /// Spends a code: new password, and every other device is out, in case
+    /// somebody else had got in.
+    pub fn recover(&mut self, device: &str, label: &str, username: &str, code: &[u8], hash: &str, now: u64) -> Done {
+        let t = self.0.transaction()?;
+        let id = Self::id_of(&t, username)?;
+        if t.execute("DELETE FROM codes WHERE account = ?1 AND digest = ?2", params![id, code])? == 0 {
+            return Err(Problem::NoAccount);
+        }
+        t.execute("DELETE FROM devices WHERE account = ?1 AND device <> ?2", params![id, device])?;
+        t.execute("DELETE FROM approvals WHERE account = ?1", [id])?;
+        t.execute("UPDATE accounts SET password = ?2 WHERE id = ?1", params![id, hash])?;
+        link(&t, id, device, label, now)?;
+        Ok(t.commit()?)
+    }
+
+    pub fn set_password(&mut self, device: &str, hash: &str) -> Done {
+        let id = account_of(&self.0, device)?.ok_or(Problem::NoAccount)?;
+        self.0.execute("UPDATE accounts SET password = ?2 WHERE id = ?1", params![id, hash])?;
+        Ok(())
+    }
+
+    pub fn set_codes(&mut self, device: &str, codes: &[Vec<u8>]) -> Done {
+        let t = self.0.transaction()?;
+        let id = account_of(&t, device)?.ok_or(Problem::NoAccount)?;
+        put_codes(&t, id, codes)?;
+        Ok(t.commit()?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    /// Asks the account's other devices to let this one in with a new password.
+    /// Says nothing when the account does not exist.
+    pub fn ask(&mut self, device: &str, label: &str, username: &str, hash: &str, id: &str, number: &str, now: u64) -> Done {
+        let t = self.0.transaction()?;
+        t.execute("DELETE FROM approvals WHERE asked <= ?1", [still_valid(now)])?;
+        if account_of(&t, device)?.is_some() {
+            return Err(Problem::Linked);
+        }
+        let account = match Self::id_of(&t, username) {
+            Ok(a) => a,
+            Err(Problem::NoAccount) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let waiting: i64 = t.query_row(
+            "SELECT count(*) FROM approvals WHERE account = ?1 AND device <> ?2",
+            params![account, device],
+            |r| r.get(0),
+        )?;
+        if waiting < 3 {
+            t.execute(
+                "INSERT OR REPLACE INTO approvals VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![device, account, id, number, label, hash, now as i64],
+            )?;
+        }
+        Ok(t.commit()?)
+    }
+
+    pub fn decide(&mut self, device: &str, id: &str, yes: bool, now: u64) -> Done {
+        let t = self.0.transaction()?;
+        let account = account_of(&t, device)?.ok_or(Problem::NoAccount)?;
+        let (new, label, hash): (String, String, String) = t
+            .query_row(
+                "SELECT device, label, password FROM approvals WHERE id = ?1 AND account = ?2 AND asked > ?3",
+                params![id, account, still_valid(now)],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .ok_or(Problem::NotYours)?;
+        t.execute("DELETE FROM approvals WHERE id = ?1", [id])?;
+        if yes {
+            link(&t, account, &new, &label, now)?;
+            t.execute("UPDATE accounts SET password = ?2 WHERE id = ?1", params![account, hash])?;
+        }
+        Ok(t.commit()?)
+    }
+
+    /// Takes a device out of the account. The names stay in the account.
+    pub fn unlink(&mut self, device: &str, which: &str) -> Done {
+        let id = account_of(&self.0, device)?.ok_or(Problem::NoAccount)?;
+        let n = self.0.execute("DELETE FROM devices WHERE account = ?1 AND device = ?2", params![id, which])?;
+        if n == 0 { Err(Problem::NotYours) } else { Ok(()) }
+    }
+
+    pub fn delete(&mut self, device: &str, now: u64) -> Done {
+        let t = self.0.transaction()?;
+        let id = account_of(&t, device)?.ok_or(Problem::NoAccount)?;
+        t.execute("UPDATE names SET freed = ?2 WHERE owner = ?1 AND freed IS NULL", params![format!("a:{id}"), now as i64])?;
+        t.execute("DELETE FROM accounts WHERE id = ?1", [id])?;
+        Ok(t.commit()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mine(s: &Store, d: &str) -> Vec<String> {
+        s.of(d, HOLD).unwrap().into_iter().map(|n| n.0).collect()
+    }
+
+    #[test]
+    fn three_names_each_and_freed_ones_wait_for_their_owner() {
+        let mut s = Store::open(":memory:").unwrap();
+        for n in ["uno", "dos", "tres"] {
+            s.claim("a", n, "mia", None, 0).unwrap();
+        }
+        assert!(matches!(s.claim("a", "cuatro", "mia", None, 0), Err(Problem::Limit)));
+        s.claim("b", "cuatro", "mia", None, 0).unwrap(); // the refused claim left nothing behind
+        s.claim("a", "cinco", "mia", Some("uno"), 0).unwrap();
+        assert!(matches!(s.claim("b", "uno", "mia", None, HOLD - 1), Err(Problem::Taken)));
+        s.claim("b", "uno", "mia", None, HOLD).unwrap();
+        assert!(matches!(s.release("a", "uno", 0), Err(Problem::NotYours)));
+        // A failed change keeps the old name
+        assert!(matches!(s.claim("a", "uno", "mia", Some("dos"), HOLD), Err(Problem::Taken)));
+        assert_eq!(mine(&s, "a"), ["cinco", "dos", "tres"]);
+        s.claim("b", "dos", "mia", None, HOLD + UNUSED).unwrap();
+    }
+
+    #[test]
+    fn an_account_keeps_the_names_across_devices() {
+        let mut s = Store::open(":memory:").unwrap();
+        s.claim("old", "casa", "mia", None, 0).unwrap();
+        s.register("old", "PC", "ana", "h1", &[vec![1], vec![2]], 0).unwrap();
+        assert!(matches!(s.register("x", "PC", "ana", "h", &[], 0), Err(Problem::User)));
+        assert!(matches!(s.register("old", "PC", "eva", "h", &[], 0), Err(Problem::Linked)));
+        assert!(s.password_of("eva").unwrap().is_none(), "a refused register leaves nothing");
+
+        s.claim("new", "otra", "mia", None, 0).unwrap();
+        s.login("new", "PC", "ana", 0).unwrap();
+        assert_eq!((mine(&s, "new"), mine(&s, "old")), (vec!["casa".to_string(), "otra".into()], vec!["casa".into(), "otra".into()]));
+
+        for n in ["r1x", "r2x"] {
+            s.claim("full", n, "mia", None, 0).unwrap();
+        }
+        assert!(matches!(s.login("full", "PC", "ana", 0), Err(Problem::Merge)));
+
+        // A lost PC goes, its names stay
+        s.unlink("new", "old").unwrap();
+        assert!(mine(&s, "old").is_empty());
+        assert!(matches!(s.unlink("old", "new"), Err(Problem::NoAccount)));
+
+        s.delete("new", 0).unwrap();
+        assert!(s.account("new", 0).unwrap().is_none() && mine(&s, "new").is_empty());
+        assert!(matches!(s.claim("b", "casa", "mia", None, HOLD - 1), Err(Problem::Taken)));
+    }
+
+    #[test]
+    fn a_code_works_once_and_puts_the_others_out() {
+        let mut s = Store::open(":memory:").unwrap();
+        s.register("thief", "PC", "ana", "h1", &[vec![1], vec![2]], 0).unwrap();
+        assert!(matches!(s.recover("me", "PC", "ana", &[9], "h2", 0), Err(Problem::NoAccount)));
+        s.recover("me", "PC", "ana", &[1], "h2", 0).unwrap();
+        assert!(s.account("thief", 0).unwrap().is_none());
+        assert_eq!(s.account("me", 0).unwrap().unwrap().codes, 1);
+        assert_eq!(s.password_of("ana").unwrap().unwrap(), "h2");
+        assert!(matches!(s.recover("thief", "PC", "ana", &[1], "h3", 0), Err(Problem::NoAccount)));
+    }
+
+    #[test]
+    fn only_the_accounts_own_devices_let_a_new_one_in() {
+        let mut s = Store::open(":memory:").unwrap();
+        s.register("pc", "PC", "ana", "h1", &[], 0).unwrap();
+        s.register("other", "PC", "eva", "h1", &[], 0).unwrap();
+        s.ask("new", "Mac", "ana", "h2", "id1", "42", 0).unwrap();
+        s.ask("new2", "Mac", "nadie", "h2", "id2", "42", 0).unwrap(); // no hint that it does not exist
+        assert_eq!(s.account("pc", 1).unwrap().unwrap().waiting[0].number, "42");
+        assert!(matches!(s.decide("other", "id1", true, 1), Err(Problem::NotYours)));
+        assert!(matches!(s.decide("new", "id1", true, 1), Err(Problem::NoAccount)));
+        assert!(matches!(s.decide("pc", "id1", true, APPROVAL), Err(Problem::NotYours)), "too late");
+        s.decide("pc", "id1", true, 1).unwrap();
+        assert_eq!(s.account("new", 1).unwrap().unwrap().devices.len(), 2);
+        assert_eq!(s.password_of("ana").unwrap().unwrap(), "h2");
+        s.ask("bad", "Mac", "ana", "h3", "id3", "10", 1).unwrap();
+        s.decide("pc", "id3", false, 2).unwrap();
+        assert!(s.account("bad", 2).unwrap().is_none());
+        assert_eq!(s.password_of("ana").unwrap().unwrap(), "h2");
+    }
+}

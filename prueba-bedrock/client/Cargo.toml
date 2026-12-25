@@ -1,0 +1,13 @@
+[package]
+name = "bclient"
+version = "0.0.1"
+edition = "2024"
+[workspace]
+[dependencies]
+nethernet = { path = "../src/nethernet/nethernet" }
+nethernet-tokio = { path = "../src/nethernet/nethernet-tokio" }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2", "charset", "json"] }
+tokio = { version = "1", features = ["full"] }
+bytes = "1"
+[profile.dev]
+opt-level = 1

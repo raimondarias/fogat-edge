@@ -1,0 +1,474 @@
+//! auth.xero.lol: which PC owns each subdomain. A PC is its public key, and it
+//! signs every request. An account is optional: it only groups PCs, so that the
+//! subdomains outlive any of them.
+mod secrets;
+mod store;
+
+use anyhow::{Context, Result};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::Router;
+use fogat_protocol::{keys, names};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use secrets::Meter;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use store::{Problem, Store};
+use tokio::sync::Semaphore;
+
+const PASS_SECONDS: u64 = 3600;
+const DAY: u64 = 86400;
+const QUARTER: u64 = 900;
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Region {
+    id: String,
+    city: String,
+    host: String,
+    port: u16,
+}
+
+#[derive(Deserialize)]
+struct Config {
+    listen: std::net::SocketAddr,
+    database: String,
+    issuer_key: String,
+    regions: Vec<Region>,
+}
+
+struct App {
+    store: Mutex<Store>,
+    issuer: keys::Key,
+    regions: Vec<Region>,
+    meter: Mutex<Meter>,
+    /// Checking a password takes memory on purpose: two at a time.
+    hashing: Semaphore,
+    /// Checked when the user does not exist, to take the same time.
+    decoy: String,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn no(status: StatusCode, error: &str) -> Response {
+    (status, [("content-type", "application/json")], json!({ "error": error }).to_string()).into_response()
+}
+
+fn yes(v: serde_json::Value) -> Response {
+    ([("content-type", "application/json"), ("cache-control", "no-store")], v.to_string()).into_response()
+}
+
+fn why(p: Problem) -> Response {
+    match p {
+        Problem::Name(names::Problem::Length) => no(StatusCode::BAD_REQUEST, "length"),
+        Problem::Name(names::Problem::Characters) => no(StatusCode::BAD_REQUEST, "characters"),
+        Problem::Name(names::Problem::Reserved) => no(StatusCode::CONFLICT, "reserved"),
+        Problem::Taken => no(StatusCode::CONFLICT, "taken"),
+        Problem::Limit => no(StatusCode::CONFLICT, "limit"),
+        Problem::NotYours => no(StatusCode::NOT_FOUND, "missing"),
+        Problem::User => no(StatusCode::CONFLICT, "user"),
+        Problem::Linked => no(StatusCode::CONFLICT, "linked"),
+        Problem::NoAccount => no(StatusCode::FORBIDDEN, "credentials"),
+        Problem::Merge => no(StatusCode::CONFLICT, "merge"),
+        Problem::Devices => no(StatusCode::CONFLICT, "devices"),
+        Problem::Database(e) => {
+            println!("database: {e}");
+            no(StatusCode::INTERNAL_SERVER_ERROR, "server")
+        }
+    }
+}
+
+impl App {
+    fn new(store: Store, issuer: keys::Key, regions: Vec<Region>) -> Option<Self> {
+        Some(Self {
+            store: Mutex::new(store),
+            issuer,
+            regions,
+            meter: Default::default(),
+            hashing: Semaphore::new(2),
+            decoy: secrets::hash("nobody has this one")?,
+        })
+    }
+
+    fn allow(&self, what: &str, who: &str, most: u32, seconds: u64) -> bool {
+        lock(&self.meter).allow(what, who, most, seconds, keys::now())
+    }
+}
+
+/// The PC a request comes from, once its signature is checked.
+fn device(method: &Method, uri: &Uri, headers: &HeaderMap, body: &[u8]) -> Result<String, Response> {
+    let get = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let (device, signature) = (get("x-fogat-device"), get("x-fogat-signature"));
+    let time: u64 = get("x-fogat-time").parse().unwrap_or(0);
+    let text = keys::request_text(method.as_str(), uri.path(), time, body);
+    if !keys::is_public_key(device) || !keys::verify(device, &text, signature) {
+        return Err(no(StatusCode::UNAUTHORIZED, "signature"));
+    }
+    if keys::now().abs_diff(time) > keys::CLOCK_MARGIN {
+        return Err(no(StatusCode::UNAUTHORIZED, "clock"));
+    }
+    Ok(device.to_string())
+}
+
+#[derive(Deserialize)]
+struct Claim {
+    name: String,
+    region: String,
+    /// The name it replaces, if any.
+    #[serde(default)]
+    instead_of: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Release {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct Credentials {
+    username: String,
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    label: String,
+}
+
+#[derive(Deserialize)]
+struct Own {
+    password: String,
+    #[serde(default)]
+    new_password: String,
+}
+
+#[derive(Deserialize)]
+struct Decision {
+    id: String,
+    approve: bool,
+}
+
+#[derive(Deserialize)]
+struct Which {
+    device: String,
+}
+
+/// Extra things an answer may carry, besides the pass.
+type Extra = serde_json::Map<String, serde_json::Value>;
+type Outcome = Result<Extra, Response>;
+
+fn parse<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Response> {
+    serde_json::from_slice(body).map_err(|_| no(StatusCode::BAD_REQUEST, "request"))
+}
+
+fn slow() -> Response {
+    no(StatusCode::TOO_MANY_REQUESTS, "slow")
+}
+
+fn broken() -> Response {
+    no(StatusCode::INTERNAL_SERVER_ERROR, "server")
+}
+
+fn hash(password: &str) -> Result<String, Response> {
+    secrets::hash(password).ok_or_else(broken)
+}
+
+/// The codes to show once, and what is stored of them.
+fn codes() -> Result<(serde_json::Value, Vec<Vec<u8>>), Response> {
+    let all: Vec<String> = (0..secrets::CODES).map_while(|_| secrets::code()).collect();
+    if all.len() < secrets::CODES {
+        return Err(broken());
+    }
+    let digests = all.iter().map(|c| secrets::code_digest(c)).collect();
+    Ok((json!(all), digests))
+}
+
+fn label(text: &str) -> String {
+    let t: String = text.chars().filter(|c| !c.is_control()).take(40).collect();
+    if t.trim().is_empty() { "PC".into() } else { t.trim().into() }
+}
+
+fn act(app: &App, who: &str, ip: &str, method: &Method, path: &str, body: &[u8]) -> Outcome {
+    let now = keys::now();
+    let mut extra = Extra::new();
+    let store = || lock(&app.store);
+    match (method.as_str(), path) {
+        ("POST", "/v1/pass") => {}
+        (_, "/v1/names") => {
+            if !app.allow("names", ip, 40, DAY) || !app.allow("names", who, 20, DAY) {
+                return Err(slow());
+            }
+            if *method == Method::POST {
+                let c: Claim = parse(body)?;
+                if !app.regions.iter().any(|r| r.id == c.region) {
+                    return Err(no(StatusCode::BAD_REQUEST, "region"));
+                }
+                store().claim(who, &names::tidy(&c.name), &c.region, c.instead_of.as_deref(), now).map_err(why)?;
+            } else {
+                store().release(who, &parse::<Release>(body)?.name, now).map_err(why)?;
+            }
+        }
+        ("POST", "/v1/account/register" | "/v1/account/login" | "/v1/account/recover" | "/v1/account/ask") => {
+            let c: Credentials = parse(body)?;
+            let (user, label) = (names::tidy(&c.username), label(&c.label));
+            // By address and user together, so nobody can lock another person out;
+            // the wide limit by user stops guesses that come from many places.
+            if !app.allow("tries", ip, 40, QUARTER)
+                || !app.allow("tries", &format!("{ip}|{user}"), 10, QUARTER)
+                || !app.allow("user", &user, 200, DAY)
+            {
+                return Err(slow());
+            }
+            let kind = path.rsplit('/').next().unwrap_or("");
+            if kind != "login" && !secrets::acceptable(&user, &c.password) {
+                return Err(no(StatusCode::BAD_REQUEST, "password"));
+            }
+            match kind {
+                "register" => {
+                    // Same shape as an address, without its reserved words
+                    match names::check(&user) {
+                        Err(names::Problem::Length) => return Err(no(StatusCode::BAD_REQUEST, "user-length")),
+                        Err(names::Problem::Characters) => return Err(no(StatusCode::BAD_REQUEST, "user-characters")),
+                        Err(names::Problem::Reserved) => return Err(no(StatusCode::CONFLICT, "user")),
+                        Ok(()) => {}
+                    }
+                    if !app.allow("register", ip, 5, DAY) {
+                        return Err(slow());
+                    }
+                    let (shown, kept) = codes()?;
+                    store().register(who, &label, &user, &hash(&c.password)?, &kept, now).map_err(why)?;
+                    extra.insert("codes".into(), shown);
+                }
+                "login" => {
+                    let known = store().password_of(&user).map_err(why)?;
+                    let good = secrets::matches(&c.password, known.as_deref().unwrap_or(&app.decoy));
+                    if !good || known.is_none() {
+                        return Err(no(StatusCode::FORBIDDEN, "credentials"));
+                    }
+                    store().login(who, &label, &user, now).map_err(why)?;
+                }
+                "recover" => {
+                    let code = secrets::code_digest(&c.code);
+                    store().recover(who, &label, &user, &code, &hash(&c.password)?, now).map_err(why)?;
+                }
+                _ => {
+                    let random = secrets::random(18).ok_or_else(broken)?;
+                    let number = format!("{:02}", 10 + u32::from(random[0]) * 90 / 256);
+                    let id: String = random[1..].iter().map(|b| format!("{b:02x}")).collect();
+                    store().ask(who, &label, &user, &hash(&c.password)?, &id, &number, now).map_err(why)?;
+                    extra.insert("number".into(), json!(number));
+                    extra.insert("seconds".into(), json!(store::APPROVAL));
+                }
+            }
+        }
+        ("POST", "/v1/account/password" | "/v1/account/codes" | "/v1/account/delete") => {
+            let own: Own = parse(body)?;
+            if !app.allow("own", who, 10, QUARTER) {
+                return Err(slow());
+            }
+            let me = store().account(who, now).map_err(why)?.ok_or_else(|| why(Problem::NoAccount))?;
+            let known = store().password_of(&me.username).map_err(why)?.unwrap_or_default();
+            if !secrets::matches(&own.password, &known) {
+                return Err(no(StatusCode::FORBIDDEN, "current"));
+            }
+            if path.ends_with("password") {
+                if !secrets::acceptable(&me.username, &own.new_password) {
+                    return Err(no(StatusCode::BAD_REQUEST, "password"));
+                }
+                store().set_password(who, &hash(&own.new_password)?).map_err(why)?;
+            } else if path.ends_with("codes") {
+                let (shown, kept) = codes()?;
+                store().set_codes(who, &kept).map_err(why)?;
+                extra.insert("codes".into(), shown);
+            } else {
+                store().delete(who, now).map_err(why)?;
+            }
+        }
+        ("POST", "/v1/account/decide") => {
+            let d: Decision = parse(body)?;
+            store().decide(who, &d.id, d.approve, now).map_err(why)?;
+        }
+        ("POST", "/v1/account/unlink") => store().unlink(who, &parse::<Which>(body)?.device).map_err(why)?,
+        _ => return Err(no(StatusCode::NOT_FOUND, "request")),
+    }
+    Ok(extra)
+}
+
+async fn handle(State(app): State<Arc<App>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
+    let who = match device(&method, &uri, &headers, &body) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    // nginx puts the real address here; this service only listens on the machine itself
+    let ip = headers.get("x-real-ip").and_then(|v| v.to_str().ok()).unwrap_or("unknown").to_string();
+    if !app.allow("all", &ip, 600, QUARTER) {
+        return slow();
+    }
+    let path = uri.path().to_string();
+    let held = app.clone();
+    let _turn = match path.starts_with("/v1/account/") {
+        true => held.hashing.acquire().await.ok(),
+        false => None,
+    };
+    let done = tokio::task::spawn_blocking(move || {
+        let mut answer = match act(&app, &who, &ip, &method, &path, &body) {
+            Ok(extra) => extra,
+            Err(r) => return r,
+        };
+        // Every answer brings a fresh pass with the names as they are now
+        let now = keys::now();
+        let (mine, account) = {
+            let store = lock(&app.store);
+            match (store.of(&who, now), store.account(&who, now)) {
+                (Ok(m), Ok(a)) => (m, a),
+                (Err(p), _) | (_, Err(p)) => return why(p),
+            }
+        };
+        let expires = now + PASS_SECONDS;
+        let pass = keys::Pass { device: who, names: mine.iter().map(|n| n.0.clone()).collect(), expires };
+        let Some(pass) = pass.seal(&app.issuer) else { return broken() };
+        let mine: Vec<_> = mine.into_iter().map(|(name, region)| json!({ "name": name, "region": region })).collect();
+        answer.insert("pass".into(), json!(pass));
+        answer.insert("expires".into(), json!(expires));
+        answer.insert("names".into(), json!(mine));
+        answer.insert("regions".into(), json!(app.regions));
+        answer.insert("account".into(), json!(account));
+        yes(serde_json::Value::Object(answer))
+    });
+    done.await.unwrap_or_else(|_| broken())
+}
+
+fn router(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/", get(|| async { "Fogat" }))
+        .route("/v1/pass", axum::routing::post(handle))
+        .route("/v1/names", axum::routing::post(handle).delete(handle))
+        .route("/v1/account/{what}", axum::routing::post(handle))
+        .layer(DefaultBodyLimit::max(4096))
+        .with_state(app)
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [cmd, path] = &args[..] {
+        if cmd == "new-key" {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let text = keys::Key::generate().context("cannot make a key")?;
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+            f.write_all(text.as_bytes())?;
+            println!("{}", keys::Key::from_text(&text).context("bad key")?.public());
+            return Ok(());
+        }
+    }
+    let path = args.first().context("usage: fogat-auth <config.json> | new-key <file>")?;
+    let config: Config = serde_json::from_slice(&std::fs::read(path)?)?;
+    let issuer = keys::Key::from_text(&std::fs::read_to_string(&config.issuer_key)?).context("bad issuer key")?;
+    println!("issuer {}", issuer.public());
+    let app = App::new(Store::open(&config.database)?, issuer, config.regions).context("cannot hash")?;
+    let listener = tokio::net::TcpListener::bind(config.listen).await?;
+    println!("ready on {}", config.listen);
+    axum::serve(listener, router(Arc::new(app)))
+        .with_graceful_shutdown(async {
+            if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                s.recv().await;
+            }
+        })
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    fn key() -> keys::Key {
+        keys::Key::from_text(&keys::Key::generate().unwrap()).unwrap()
+    }
+
+    async fn call(app: &Arc<App>, k: &keys::Key, method: &str, path: &str, body: &str, time: u64) -> (u16, serde_json::Value) {
+        let r = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("x-fogat-device", k.public())
+            .header("x-fogat-time", time)
+            .header("x-fogat-signature", k.sign(&keys::request_text(method, path, time, body.as_bytes())))
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let r = router(app.clone()).oneshot(r).await.unwrap();
+        let s = r.status().as_u16();
+        (s, serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes()).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn a_pc_gets_its_names_and_a_pass_for_them() {
+        let issuer = key();
+        let public = issuer.public();
+        let mia = Region { id: "mia".into(), city: "Miami".into(), host: "mia.xero.lol".into(), port: 7443 };
+        let app = Arc::new(App::new(Store::open(":memory:").unwrap(), issuer, vec![mia]).unwrap());
+        let (a, b, t) = (key(), key(), keys::now());
+        let claim = |n: &str| format!(r#"{{"name":"{n}","region":"mia"}}"#);
+        let (s, v) = call(&app, &a, "POST", "/v1/names", &claim("Amigos"), t).await;
+        assert_eq!(s, 200);
+        let pass = keys::Pass::open(v["pass"].as_str().unwrap(), &public, t).unwrap();
+        assert_eq!((pass.device, pass.names), (a.public(), vec!["amigos".to_string()]));
+
+        let (s, v) = call(&app, &b, "POST", "/v1/names", &claim("amigos"), t).await;
+        assert_eq!((s, v["error"].as_str()), (409, Some("taken")));
+        let (s, v) = call(&app, &b, "DELETE", "/v1/names", r#"{"name":"amigos"}"#, t).await;
+        assert_eq!((s, v["error"].as_str()), (404, Some("missing")));
+        let (_, v) = call(&app, &b, "POST", "/v1/pass", "", t).await;
+        assert_eq!(v["names"], json!([]));
+
+        let (s, v) = call(&app, &a, "POST", "/v1/pass", "", t - 600).await;
+        assert_eq!((s, v["error"].as_str()), (401, Some("clock")));
+        let r = Request::post("/v1/pass").header("x-fogat-device", a.public()).header("x-fogat-time", t).body(Body::empty());
+        assert_eq!(router(app.clone()).oneshot(r.unwrap()).await.unwrap().status(), 401);
+    }
+
+    #[tokio::test]
+    async fn accounts_open_with_the_right_words_only() {
+        let app = Arc::new(App::new(Store::open(":memory:").unwrap(), key(), vec![]).unwrap());
+        let (a, b, t) = (key(), key(), keys::now());
+        let send = |k, path, body: serde_json::Value| {
+            let (app, body) = (app.clone(), body.to_string());
+            async move { call(&app, k, "POST", path, &body, t).await }
+        };
+        let words = |p: &str| json!({ "username": "Ana-1", "password": p, "label": "macOS" });
+        let (s, v) = send(&a, "/v1/account/register", words("corta")).await;
+        assert_eq!((s, v["error"].as_str()), (400, Some("password")));
+        let (s, v) = send(&a, "/v1/account/register", words("tres gatos verdes")).await;
+        assert_eq!((s, v["account"]["username"].as_str()), (200, Some("ana-1")));
+        let code = v["codes"][0].as_str().unwrap().to_string();
+        assert_eq!(v["codes"].as_array().unwrap().len(), 8);
+
+        let (s, v) = send(&b, "/v1/account/login", words("tres gatos rojos")).await;
+        assert_eq!((s, v["error"].as_str()), (403, Some("credentials")));
+        let (s, v) = send(&b, "/v1/account/login", json!({ "username": "nadie", "password": "tres gatos rojos" })).await;
+        assert_eq!((s, v["error"].as_str()), (403, Some("credentials")));
+        let recover = json!({ "username": "ana-1", "password": "cuatro perros azules", "code": code });
+        assert_eq!(send(&b, "/v1/account/recover", recover.clone()).await.0, 200);
+        assert_eq!(send(&a, "/v1/account/recover", recover).await.0, 403);
+        let (s, v) = send(&a, "/v1/account/login", words("cuatro perros azules")).await;
+        assert_eq!((s, v["account"]["devices"].as_array().unwrap().len()), (200, 2));
+        let (s, v) = send(&a, "/v1/account/delete", json!({ "password": "no es esta" })).await;
+        assert_eq!((s, v["error"].as_str()), (403, Some("current")));
+        assert!(!v.to_string().contains("argon2"));
+
+        let c = key();
+        let mut last = 0;
+        for _ in 0..12 {
+            last = send(&c, "/v1/account/login", words("adivinando otra vez")).await.0;
+        }
+        assert_eq!(last, 429);
+    }
+}

@@ -1,0 +1,32 @@
+diff --git a/nethernet-tokio/src/signaling/http/client.rs b/nethernet-tokio/src/signaling/http/client.rs
+index 28c4436..f3db003 100644
+--- a/nethernet-tokio/src/signaling/http/client.rs
++++ b/nethernet-tokio/src/signaling/http/client.rs
+@@ -83,7 +83,13 @@ impl HttpSignaling {
+             .post(self.join_url(&signal.network_id)?)
+             .header(CONTENT_TYPE, join::CONTENT_TYPE)
+             .header(USER_AGENT, join::CLIENT_USER_AGENT)
+-            .body(signal.data.clone())
++            .body({
++                // test only: sign the offer the way a game client does
++                let now = std::time::SystemTime::now();
++                let me = nethernet::identity::ServerIdentity::generate("test", now).map_err(NetherError::Identity)?;
++                let id = me.identity_value(&signal.data, now).map_err(NetherError::Identity)?;
++                signal.data.replacen("m=", &format!("a=identity:{id}\r\nm="), 1)
++            })
+             .send()
+             .await
+             .map_err(|e| NetherError::Other(format!("signal offer: {}", e)))?;
+diff --git a/nethernet/src/identity/trust.rs b/nethernet/src/identity/trust.rs
+index d67d1af..f32af9e 100644
+--- a/nethernet/src/identity/trust.rs
++++ b/nethernet/src/identity/trust.rs
+@@ -21,7 +21,7 @@ impl TokenTrust {
+     pub fn claims(&self, identity: &Identity, now: SystemTime) -> Result<Claims> {
+         let jws = Jws::parse(&identity.assertion.token)?;
+         let claims = jws.claims()?;
+-        claims.check_expiry(now)?;
++        if claims.expiry().is_some() { claims.check_expiry(now)?; }
+ 
+         let TokenTrust::Minecraft(keys) = self else {
+             return Ok(claims);
