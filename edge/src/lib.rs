@@ -23,6 +23,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -56,6 +57,7 @@ fn agents_port() -> u16 {
 }
 
 const OFF: &str = "Este servidor está apagado o no existe.\nThis server is off or does not exist.";
+const SILENT: &str = "El servidor no ha respondido. Prueba en unos segundos.\nThe server did not answer. Try again in a few seconds.";
 const BUSY: &str = "Demasiadas conexiones. Prueba en unos segundos.\nToo many connections. Try again in a few seconds.";
 
 pub(crate) struct Shared {
@@ -110,7 +112,8 @@ fn quic(config: &Config) -> Result<quinn::ServerConfig> {
     let mut made = quinn::ServerConfig::with_crypto(Arc::new(tls));
     let mut t = quinn::TransportConfig::default();
     t.keep_alive_interval(Some(Duration::from_secs(5)));
-    t.max_idle_timeout(Some(Duration::from_secs(15).try_into()?));
+    // A busy PC can go quiet for a while; leaving sends everyone away
+    t.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
     // Fogat only ever opens the control stream
     t.max_concurrent_bidi_streams(1u8.into());
     t.max_concurrent_uni_streams(0u8.into());
@@ -205,8 +208,37 @@ async fn accept_java(shared: Arc<Shared>, listener: TcpListener) {
     }
 }
 
+/// Joins a player with their server. False if the server left without a word:
+/// only then can something still be said to the player.
+///
+/// Both ways from the start: the game often sends its second packet on its own,
+/// and the server says nothing until it has it.
+async fn carry<P, T, B>(player: &mut P, to: &mut T, back: &mut B) -> bool
+where
+    P: AsyncRead + AsyncWrite + Unpin,
+    T: AsyncWrite + Unpin,
+    B: AsyncRead + Unpin,
+{
+    let (mut r, mut w) = tokio::io::split(player);
+    let answers = async {
+        let mut first = [0; 4096];
+        match back.read(&mut first).await {
+            Ok(n) if n > 0 => {
+                if w.write_all(&first[..n]).await.is_ok() {
+                    let _ = tokio::io::copy(back, &mut w).await;
+                }
+                true
+            }
+            _ => false,
+        }
+    };
+    tokio::select! {
+        _ = tokio::io::copy(&mut r, to) => true,
+        answered = answers => answered,
+    }
+}
+
 async fn java_player(shared: &Shared, mut player: tokio::net::TcpStream, from: IpAddr) -> Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (Some(_permit), Ok(_room)) = (shared.java.enter(from), shared.room.try_acquire()) else {
         return Ok(());
     };
@@ -226,6 +258,7 @@ async fn java_player(shared: &Shared, mut player: tokio::net::TcpStream, from: I
     .await??;
 
     let mut text = OFF;
+    let mut asked = false;
     if let Some((name, agent)) = shared.find(&host) {
         match agent.enter() {
             Some(_place) => {
@@ -233,18 +266,12 @@ async fn java_player(shared: &Shared, mut player: tokio::net::TcpStream, from: I
                 match tokio::time::timeout(Duration::from_secs(5), agent.open(&open)).await {
                     Ok(Ok((mut to, mut back))) => {
                         player.set_nodelay(true)?;
-                        // Nothing is sent to the player until their server answers
                         to.write_all(&b).await?;
-                        let mut first = [0; 4096];
-                        if let Some(n) = back.read(&mut first).await.ok().flatten() {
-                            player.write_all(&first[..n]).await?;
-                            let (mut r, mut w) = player.split();
-                            tokio::select! {
-                                _ = tokio::io::copy(&mut r, &mut to) => {}
-                                _ = tokio::io::copy(&mut back, &mut w) => {}
-                            }
+                        if carry(&mut player, &mut to, &mut back).await {
                             return Ok(());
                         }
+                        asked = true;
+                        text = SILENT;
                     }
                     _ => text = BUSY,
                 }
@@ -253,7 +280,7 @@ async fn java_player(shared: &Shared, mut player: tokio::net::TcpStream, from: I
         }
     }
     // The list asks once it has sent its second packet
-    if status && b.len() == length {
+    if status && !asked && b.len() == length {
         let _ = tokio::time::timeout(Duration::from_secs(3), player.read_buf(&mut b)).await;
     }
     player.write_all(&java::farewell(status, text)).await?;
@@ -261,4 +288,37 @@ async fn java_player(shared: &Shared, mut player: tokio::net::TcpStream, from: I
     // Closing with unread data would drop the message on its way
     let _ = tokio::time::timeout(Duration::from_secs(2), player.read(&mut [0; 64])).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::duplex;
+
+    /// The server only answers once it has both packets, as Minecraft does.
+    #[tokio::test]
+    async fn a_second_packet_on_its_own_also_arrives() {
+        let (mut game, mut player) = duplex(1024);
+        let (mut to, mut server_in) = duplex(1024);
+        let (mut server_out, mut back) = duplex(1024);
+        let joined = tokio::spawn(async move { carry(&mut player, &mut to, &mut back).await });
+        game.write_all(b"login").await.unwrap();
+        let mut b = [0; 5];
+        let got = tokio::time::timeout(Duration::from_secs(1), server_in.read_exact(&mut b)).await;
+        got.expect("the second packet never arrived").unwrap();
+        server_out.write_all(b"hello").await.unwrap();
+        game.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"hello");
+        drop(game);
+        assert!(joined.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_silent_server_leaves_room_for_a_message() {
+        let (_game, mut player) = duplex(64);
+        let (mut to, _server) = duplex(64);
+        let (gone, mut back) = duplex(64);
+        drop(gone);
+        assert!(!carry(&mut player, &mut to, &mut back).await);
+    }
 }
