@@ -2,6 +2,7 @@
 //! signs every request. An account is optional: it only groups PCs, so that the
 //! subdomains outlive any of them.
 mod discord;
+mod feedback;
 mod secrets;
 mod store;
 
@@ -42,6 +43,9 @@ struct Config {
     regions: Vec<Region>,
     #[serde(default)]
     discord: Option<discord::Settings>,
+    /// A file with the address of the channel for people's comments.
+    #[serde(default)]
+    feedback: Option<String>,
 }
 
 struct App {
@@ -56,6 +60,7 @@ struct App {
     /// Without it, everything but Discord works.
     discord: Option<Discord>,
     desk: Mutex<Desk>,
+    feedback: Option<feedback::Channel>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -103,6 +108,7 @@ impl App {
             decoy: secrets::hash("nobody has this one")?,
             discord,
             desk: Default::default(),
+            feedback: None,
         })
     }
 
@@ -480,6 +486,24 @@ async fn returned(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Que
     (StatusCode::SEE_OTHER, [("location", to.as_str()), ("cache-control", "no-store"), ("referrer-policy", "no-referrer")]).into_response()
 }
 
+/// Not signed: whoever writes does not have to be anyone, so what holds back
+/// abuse is how many each address may send, and all of them together.
+async fn comment(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+    let Some(channel) = &app.feedback else { return no(StatusCode::NOT_FOUND, "feedback-off") };
+    let ip = headers.get("x-real-ip").and_then(|v| v.to_str().ok()).unwrap_or("unknown");
+    let comment: feedback::Comment = match parse(&body) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if !comment.is_sane() {
+        return no(StatusCode::BAD_REQUEST, "request");
+    }
+    if !app.allow("comment", ip, 3, QUARTER) || !app.allow("comments", ip, 10, DAY) || !app.allow("comments", "everyone", 300, DAY) {
+        return slow();
+    }
+    if channel.send(&comment, keys::now()).await { yes(json!({})) } else { no(StatusCode::BAD_GATEWAY, "server") }
+}
+
 fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/", get(|| async { "Fogat" }))
@@ -488,6 +512,8 @@ fn router(app: Arc<App>) -> Router {
         .route("/v1/names", axum::routing::post(handle).delete(handle))
         .route("/v1/account/{what}", axum::routing::post(handle))
         .layer(DefaultBodyLimit::max(4096))
+        // Up to 1500 characters, of up to four bytes, some of them escaped
+        .route("/v1/feedback", axum::routing::post(comment).layer(DefaultBodyLimit::max(16384)))
         .with_state(app)
 }
 
@@ -514,7 +540,11 @@ async fn main() -> Result<()> {
     let site = site.unwrap_or_else(|| "https://discord.com".into());
     let discord = config.discord.map(|s| Discord::new(s, &site)).transpose().context("Discord")?;
     println!("discord {}", if discord.is_some() { "on" } else { "off" });
-    let app = App::new(Store::open(&config.database)?, issuer, config.regions, discord).context("cannot hash")?;
+    let mut app = App::new(Store::open(&config.database)?, issuer, config.regions, discord).context("cannot hash")?;
+    if let Some(path) = &config.feedback {
+        app.feedback = Some(feedback::Channel::new(&std::fs::read_to_string(path)?).context("bad feedback address")?);
+    }
+    println!("feedback {}", if app.feedback.is_some() { "on" } else { "off" });
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     println!("ready on {}", config.listen);
     axum::serve(listener, router(Arc::new(app)))
@@ -551,6 +581,36 @@ mod tests {
         let r = router(app.clone()).oneshot(r).await.unwrap();
         let s = r.status().as_u16();
         (s, serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes()).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn comments_arrive_and_run_out() {
+        let got: Arc<Mutex<Vec<serde_json::Value>>> = Default::default();
+        let kept = got.clone();
+        let site = Router::new().route("/hook", axum::routing::post(move |uri: Uri, body: Bytes| async move {
+            assert_eq!(uri.query(), Some("with_components=true"));
+            lock(&kept).push(serde_json::from_slice(&body).unwrap());
+            StatusCode::NO_CONTENT
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}/hook", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, site).await });
+        let mut app = App::new(Store::open(":memory:").unwrap(), key(), vec![], None).unwrap();
+        let send = |app: Arc<App>, body: serde_json::Value| async move {
+            let r = Request::post("/v1/feedback").body(Body::from(body.to_string())).unwrap();
+            router(app).oneshot(r).await.unwrap().status().as_u16()
+        };
+        app.feedback = feedback::Channel::new(&address);
+        let app = Arc::new(app);
+        let good = json!({ "kind": "idea", "text": "á".repeat(1500), "version": "0.2.0", "system": "Linux", "language": "es" });
+        assert_eq!(send(app.clone(), json!({ "kind": "idea", "text": "corto" })).await, 400);
+        for _ in 0..3 {
+            assert_eq!(send(app.clone(), good.clone()).await, 200);
+        }
+        assert_eq!(send(app, good.clone()).await, 429);
+        assert_eq!(lock(&got).len(), 3);
+        let off = Arc::new(App::new(Store::open(":memory:").unwrap(), key(), vec![], None).unwrap());
+        assert_eq!(send(off, good).await, 404);
     }
 
     #[tokio::test]
