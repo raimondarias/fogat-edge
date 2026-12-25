@@ -28,7 +28,8 @@ async fn main() {
             }
             let s = HttpSignaling::with_client(format!("{}", 7000 + i), http.build().unwrap());
             let url = format!("{}://{}:{}", a[2], a[1], edge.port());
-            let info = s.server_data(&url).await.map_err(|e| format!("status: {e}"))?;
+            // Mojang's own server says nothing here
+            let (name, protocol) = s.server_data(&url).await.map(|i| (i.server_name.to_string(), i.protocol_version)).unwrap_or(("(no status)".into(), 0));
             let start = Instant::now();
             // the client library checks the signed identity; any operator key is accepted, as on first use
             let config = ConnectionConfig { attempts: 1, server_trust: Some(nethernet::identity::TokenTrust::Any), ..Default::default() };
@@ -37,7 +38,7 @@ async fn main() {
             // RequestNetworkSettings (193) with the server's own protocol number
             let mut p = Vec::new();
             varint(193, &mut p);
-            p.extend(info.protocol_version.to_be_bytes());
+            p.extend(protocol.to_be_bytes());
             let mut batch = Vec::new();
             varint(p.len() as u32, &mut batch);
             batch.extend(p);
@@ -48,7 +49,7 @@ async fn main() {
             let took = start.elapsed();
             let peer = c.remote_addr().await;
             tokio::time::sleep(Duration::from_secs(2)).await;
-            Ok::<_, String>(format!("name={} peer={peer:?} joined={joined:?} reply={took:?} {:02x?}", info.server_name, &r[..r.len().min(12)]))
+            Ok::<_, String>(format!("name={} peer={peer:?} joined={joined:?} reply={took:?} {:02x?}", name, &r[..r.len().min(12)]))
         }));
     }
     let mut bad = 0;
