@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["edge", "auth"]
+members = ["edge", "auth", "relay"]
 exclude = ["prueba-bedrock", "prueba-pc"]
 
 [profile.release]

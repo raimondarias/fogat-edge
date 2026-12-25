@@ -1,0 +1,19 @@
+[package]
+name = "fogat-relay"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+fogat-protocol = { path = "../../Fogat/crates/fogat-protocol" }
+anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
+base64 = "0.22"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "signal", "sync"] }
+
+[dev-dependencies]
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect"] }
