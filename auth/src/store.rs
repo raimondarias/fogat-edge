@@ -25,6 +25,10 @@ pub enum Problem {
     /// This PC's names and the account's are more than allowed.
     Merge,
     Devices,
+    /// That Discord is in another account, or this one has another.
+    Discord,
+    /// Nothing else would be left to come in with.
+    OnlyDiscord,
     Database(rusqlite::Error),
 }
 
@@ -60,6 +64,10 @@ pub struct Account {
     pub username: String,
     pub devices: Vec<Device>,
     pub codes: i64,
+    /// The name of the Discord it is linked to.
+    pub discord: Option<String>,
+    /// An account made with Discord may have none.
+    pub has_password: bool,
     pub waiting: Vec<Waiting>,
 }
 
@@ -156,6 +164,18 @@ impl Store {
                  asked INTEGER NOT NULL
              ) STRICT;",
         )?;
+        // Accounts are older than Discord in them. Without a password it is ''.
+        let known: i64 =
+            c.query_row("SELECT count(*) FROM pragma_table_info('accounts') WHERE name = 'discord'", [], |r| r.get(0))?;
+        if known == 0 {
+            c.execute_batch(
+                "BEGIN;
+                 ALTER TABLE accounts ADD COLUMN discord TEXT;
+                 ALTER TABLE accounts ADD COLUMN discord_name TEXT;
+                 COMMIT;",
+            )?;
+        }
+        c.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS accounts_discord ON accounts (discord);")?;
         Ok(Self(c))
     }
 
@@ -203,7 +223,11 @@ impl Store {
 
     pub fn account(&self, device: &str, now: u64) -> Done<Option<Account>> {
         let Some(id) = account_of(&self.0, device)? else { return Ok(None) };
-        let username = self.0.query_row("SELECT username FROM accounts WHERE id = ?1", [id], |r| r.get(0))?;
+        let (username, discord, has_password) = self.0.query_row(
+            "SELECT username, discord_name, password <> '' FROM accounts WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
         let codes = self.0.query_row("SELECT count(*) FROM codes WHERE account = ?1", [id], |r| r.get(0))?;
         let mut q = self.0.prepare("SELECT device, label, added FROM devices WHERE account = ?1 ORDER BY added")?;
         let devices = q
@@ -214,7 +238,7 @@ impl Store {
         let waiting = q
             .query_map(params![id, since], |r| Ok(Waiting { id: r.get(0)?, label: r.get(1)?, number: r.get(2)? }))?
             .collect::<Result<_, _>>()?;
-        Ok(Some(Account { username, devices, codes, waiting }))
+        Ok(Some(Account { username, devices, codes, discord, has_password, waiting }))
     }
 
     pub fn password_of(&self, username: &str) -> Done<Option<String>> {
@@ -239,15 +263,66 @@ impl Store {
         Ok(t.commit()?)
     }
 
-    /// After the password has been checked.
+    /// A new account that is entered with Discord, with no password for now.
+    pub fn register_with_discord(&mut self, device: &str, label: &str, username: &str, person: (&str, &str), codes: &[Vec<u8>], now: u64) -> Done {
+        let t = self.0.transaction()?;
+        let new = t.execute(
+            "INSERT INTO accounts (username, password, discord, discord_name) VALUES (?1, '', ?2, ?3) ON CONFLICT (username) DO NOTHING",
+            params![username, person.0, person.1],
+        )?;
+        if new == 0 {
+            return Err(Problem::User);
+        }
+        let id = t.last_insert_rowid();
+        link(&t, id, device, label, now)?;
+        put_codes(&t, id, codes)?;
+        Ok(t.commit()?)
+    }
+
+    /// The account of a Discord, by its username.
+    pub fn username_of_discord(&self, id: &str) -> Done<Option<String>> {
+        Ok(self.0.query_row("SELECT username FROM accounts WHERE discord = ?1", [id], |r| r.get(0)).optional()?)
+    }
+
+    /// The Discord of this PC's account.
+    pub fn discord_of(&self, device: &str) -> Done<Option<String>> {
+        let id = account_of(&self.0, device)?.ok_or(Problem::NoAccount)?;
+        Ok(self.0.query_row("SELECT discord FROM accounts WHERE id = ?1", [id], |r| r.get(0))?)
+    }
+
+    pub fn link_discord(&mut self, device: &str, discord: &str, name: &str) -> Done {
+        let t = self.0.transaction()?;
+        let id = account_of(&t, device)?.ok_or(Problem::NoAccount)?;
+        let other: i64 = t.query_row(
+            "SELECT count(*) FROM accounts WHERE (discord = ?2 AND id <> ?1) OR (id = ?1 AND discord IS NOT NULL AND discord <> ?2)",
+            params![id, discord],
+            |r| r.get(0),
+        )?;
+        if other > 0 {
+            return Err(Problem::Discord);
+        }
+        t.execute("UPDATE accounts SET discord = ?2, discord_name = ?3 WHERE id = ?1", params![id, discord, name])?;
+        Ok(t.commit()?)
+    }
+
+    pub fn unlink_discord(&mut self, device: &str) -> Done {
+        let id = account_of(&self.0, device)?.ok_or(Problem::NoAccount)?;
+        let n = self.0.execute(
+            "UPDATE accounts SET discord = NULL, discord_name = NULL WHERE id = ?1 AND password <> ''",
+            [id],
+        )?;
+        if n == 0 { Err(Problem::OnlyDiscord) } else { Ok(()) }
+    }
+
+    /// After the password or the Discord has been checked.
     pub fn login(&mut self, device: &str, label: &str, username: &str, now: u64) -> Done {
         let t = self.0.transaction()?;
         link(&t, Self::id_of(&t, username)?, device, label, now)?;
         Ok(t.commit()?)
     }
 
-    /// Spends a code: new password, and every other device is out, in case
-    /// somebody else had got in.
+    /// Spends a code: new password, and every other device and the Discord are
+    /// out, in case somebody else had got in.
     pub fn recover(&mut self, device: &str, label: &str, username: &str, code: &[u8], hash: &str, now: u64) -> Done {
         let t = self.0.transaction()?;
         let id = Self::id_of(&t, username)?;
@@ -256,7 +331,7 @@ impl Store {
         }
         t.execute("DELETE FROM devices WHERE account = ?1 AND device <> ?2", params![id, device])?;
         t.execute("DELETE FROM approvals WHERE account = ?1", [id])?;
-        t.execute("UPDATE accounts SET password = ?2 WHERE id = ?1", params![id, hash])?;
+        t.execute("UPDATE accounts SET password = ?2, discord = NULL, discord_name = NULL WHERE id = ?1", params![id, hash])?;
         link(&t, id, device, label, now)?;
         Ok(t.commit()?)
     }
@@ -401,6 +476,49 @@ mod tests {
         assert_eq!(s.account("me", 0).unwrap().unwrap().codes, 1);
         assert_eq!(s.password_of("ana").unwrap().unwrap(), "h2");
         assert!(matches!(s.recover("thief", "PC", "ana", &[1], "h3", 0), Err(Problem::NoAccount)));
+    }
+
+    #[test]
+    fn a_discord_is_in_one_account_and_leaves_with_a_recovery() {
+        let mut s = Store::open(":memory:").unwrap();
+        s.register("pc", "PC", "ana", "h1", &[vec![1]], 0).unwrap();
+        s.register("other", "PC", "eva", "", &[], 0).unwrap();
+        s.link_discord("pc", "11", "Ana").unwrap();
+        s.link_discord("pc", "11", "Ana2").unwrap();
+        assert!(matches!(s.link_discord("other", "11", "x"), Err(Problem::Discord)));
+        assert!(matches!(s.link_discord("pc", "22", "x"), Err(Problem::Discord)));
+        s.link_discord("other", "22", "Eva").unwrap();
+        assert!(matches!(s.unlink_discord("other"), Err(Problem::OnlyDiscord)));
+        assert_eq!(s.username_of_discord("11").unwrap().as_deref(), Some("ana"));
+        let a = s.account("pc", 0).unwrap().unwrap();
+        assert_eq!((a.discord.as_deref(), a.has_password), (Some("Ana2"), true));
+        assert!(!s.account("other", 0).unwrap().unwrap().has_password);
+        s.recover("pc", "PC", "ana", &[1], "h2", 0).unwrap();
+        assert!(s.username_of_discord("11").unwrap().is_none());
+        s.link_discord("pc", "11", "Ana").unwrap();
+        s.unlink_discord("pc").unwrap();
+        assert!(s.discord_of("pc").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_database_from_before_discord_keeps_its_accounts() {
+        let path = std::env::temp_dir().join(format!("fogat-auth-{}.db", std::process::id()));
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(
+            "CREATE TABLE accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE, password TEXT NOT NULL) STRICT;
+             INSERT INTO accounts (username, password) VALUES ('ana', 'h1');",
+        )
+        .unwrap();
+        drop(c);
+        for _ in 0..2 {
+            let mut s = Store::open(path.to_str().unwrap()).unwrap();
+            assert_eq!(s.password_of("ana").unwrap().as_deref(), Some("h1"));
+            s.login("pc", "PC", "ana", 0).unwrap();
+            s.link_discord("pc", "11", "Ana").unwrap();
+        }
+        for end in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{end}", path.display()));
+        }
     }
 
     #[test]

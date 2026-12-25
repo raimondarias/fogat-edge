@@ -1,16 +1,19 @@
 //! auth.xero.lol: which PC owns each subdomain. A PC is its public key, and it
 //! signs every request. An account is optional: it only groups PCs, so that the
 //! subdomains outlive any of them.
+mod discord;
 mod secrets;
 mod store;
 
 use anyhow::{Context, Result};
+use axum::extract::Query;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
+use discord::{Desk, Discord};
 use fogat_protocol::{keys, names};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -37,6 +40,8 @@ struct Config {
     database: String,
     issuer_key: String,
     regions: Vec<Region>,
+    #[serde(default)]
+    discord: Option<discord::Settings>,
 }
 
 struct App {
@@ -48,6 +53,9 @@ struct App {
     hashing: Semaphore,
     /// Checked when the user does not exist, to take the same time.
     decoy: String,
+    /// Without it, everything but Discord works.
+    discord: Option<Discord>,
+    desk: Mutex<Desk>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -75,6 +83,8 @@ fn why(p: Problem) -> Response {
         Problem::NoAccount => no(StatusCode::FORBIDDEN, "credentials"),
         Problem::Merge => no(StatusCode::CONFLICT, "merge"),
         Problem::Devices => no(StatusCode::CONFLICT, "devices"),
+        Problem::Discord => no(StatusCode::CONFLICT, "discord-taken"),
+        Problem::OnlyDiscord => no(StatusCode::CONFLICT, "discord-only"),
         Problem::Database(e) => {
             println!("database: {e}");
             no(StatusCode::INTERNAL_SERVER_ERROR, "server")
@@ -83,7 +93,7 @@ fn why(p: Problem) -> Response {
 }
 
 impl App {
-    fn new(store: Store, issuer: keys::Key, regions: Vec<Region>) -> Option<Self> {
+    fn new(store: Store, issuer: keys::Key, regions: Vec<Region>, discord: Option<Discord>) -> Option<Self> {
         Some(Self {
             store: Mutex::new(store),
             issuer,
@@ -91,6 +101,8 @@ impl App {
             meter: Default::default(),
             hashing: Semaphore::new(2),
             decoy: secrets::hash("nobody has this one")?,
+            discord,
+            desk: Default::default(),
         })
     }
 
@@ -140,10 +152,30 @@ struct Credentials {
 }
 
 #[derive(Deserialize)]
+/// The password, or a ticket of the Discord it is linked to.
 struct Own {
+    #[serde(default)]
     password: String,
     #[serde(default)]
+    ticket: String,
+    #[serde(default)]
     new_password: String,
+}
+
+#[derive(Deserialize)]
+struct Trip {
+    port: u16,
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    ticket: String,
+    #[serde(default)]
+    label: String,
+    /// For an account that does not exist yet.
+    #[serde(default)]
+    username: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -192,6 +224,31 @@ fn label(text: &str) -> String {
     if t.trim().is_empty() { "PC".into() } else { t.trim().into() }
 }
 
+/// Same shape as an address, without its reserved words.
+fn usable(user: &str) -> Result<(), Response> {
+    match names::check(user) {
+        Err(names::Problem::Length) => Err(no(StatusCode::BAD_REQUEST, "user-length")),
+        Err(names::Problem::Characters) => Err(no(StatusCode::BAD_REQUEST, "user-characters")),
+        Err(names::Problem::Reserved) => Err(no(StatusCode::CONFLICT, "user")),
+        Ok(()) => Ok(()),
+    }
+}
+
+/// That whoever is at this PC is the owner, by the password or by Discord.
+fn prove(app: &App, who: &str, own: &Own, now: u64) -> Result<(), Response> {
+    if !own.ticket.is_empty() {
+        let person = lock(&app.desk).look(&own.ticket, who, now).ok_or_else(|| no(StatusCode::FORBIDDEN, "ticket"))?;
+        if lock(&app.store).discord_of(who).map_err(why)?.as_ref() != Some(&person.id) {
+            return Err(no(StatusCode::FORBIDDEN, "discord-other"));
+        }
+        lock(&app.desk).spend(&own.ticket);
+        return Ok(());
+    }
+    let me = lock(&app.store).account(who, now).map_err(why)?.ok_or_else(|| why(Problem::NoAccount))?;
+    let known = lock(&app.store).password_of(&me.username).map_err(why)?.unwrap_or_default();
+    if secrets::matches(&own.password, &known) { Ok(()) } else { Err(no(StatusCode::FORBIDDEN, "current")) }
+}
+
 fn act(app: &App, who: &str, ip: &str, method: &Method, path: &str, body: &[u8]) -> Outcome {
     let now = keys::now();
     let mut extra = Extra::new();
@@ -229,13 +286,7 @@ fn act(app: &App, who: &str, ip: &str, method: &Method, path: &str, body: &[u8])
             }
             match kind {
                 "register" => {
-                    // Same shape as an address, without its reserved words
-                    match names::check(&user) {
-                        Err(names::Problem::Length) => return Err(no(StatusCode::BAD_REQUEST, "user-length")),
-                        Err(names::Problem::Characters) => return Err(no(StatusCode::BAD_REQUEST, "user-characters")),
-                        Err(names::Problem::Reserved) => return Err(no(StatusCode::CONFLICT, "user")),
-                        Ok(()) => {}
-                    }
+                    usable(&user)?;
                     if !app.allow("register", ip, 5, DAY) {
                         return Err(slow());
                     }
@@ -244,7 +295,8 @@ fn act(app: &App, who: &str, ip: &str, method: &Method, path: &str, body: &[u8])
                     extra.insert("codes".into(), shown);
                 }
                 "login" => {
-                    let known = store().password_of(&user).map_err(why)?;
+                    // An account made with Discord may have no password
+                    let known = store().password_of(&user).map_err(why)?.filter(|h| !h.is_empty());
                     let good = secrets::matches(&c.password, known.as_deref().unwrap_or(&app.decoy));
                     if !good || known.is_none() {
                         return Err(no(StatusCode::FORBIDDEN, "credentials"));
@@ -265,28 +317,79 @@ fn act(app: &App, who: &str, ip: &str, method: &Method, path: &str, body: &[u8])
                 }
             }
         }
-        ("POST", "/v1/account/password" | "/v1/account/codes" | "/v1/account/delete") => {
+        ("POST", "/v1/account/password" | "/v1/account/codes" | "/v1/account/delete" | "/v1/account/discord-unlink") => {
             let own: Own = parse(body)?;
             if !app.allow("own", who, 10, QUARTER) {
                 return Err(slow());
             }
             let me = store().account(who, now).map_err(why)?.ok_or_else(|| why(Problem::NoAccount))?;
-            let known = store().password_of(&me.username).map_err(why)?.unwrap_or_default();
-            if !secrets::matches(&own.password, &known) {
-                return Err(no(StatusCode::FORBIDDEN, "current"));
+            // Before spending the ticket
+            if path.ends_with("password") && !secrets::acceptable(&me.username, &own.new_password) {
+                return Err(no(StatusCode::BAD_REQUEST, "password"));
             }
+            prove(app, who, &own, now)?;
             if path.ends_with("password") {
-                if !secrets::acceptable(&me.username, &own.new_password) {
-                    return Err(no(StatusCode::BAD_REQUEST, "password"));
-                }
                 store().set_password(who, &hash(&own.new_password)?).map_err(why)?;
             } else if path.ends_with("codes") {
                 let (shown, kept) = codes()?;
                 store().set_codes(who, &kept).map_err(why)?;
                 extra.insert("codes".into(), shown);
+            } else if path.ends_with("unlink") {
+                store().unlink_discord(who).map_err(why)?;
             } else {
                 store().delete(who, now).map_err(why)?;
             }
+        }
+        ("POST", "/v1/account/discord") => {
+            let trip: Trip = parse(body)?;
+            let Some(discord) = &app.discord else { return Err(no(StatusCode::NOT_FOUND, "discord-off")) };
+            if !app.allow("trips", ip, 40, QUARTER) || !app.allow("trips", who, 15, QUARTER) {
+                return Err(slow());
+            }
+            let state = lock(&app.desk).ask(who, trip.port, &trip.path, now);
+            let state = state.ok_or_else(|| no(StatusCode::BAD_REQUEST, "request"))?;
+            extra.insert("url".into(), json!(discord.door(&state).ok_or_else(broken)?));
+        }
+        ("POST", "/v1/account/discord-enter") => {
+            let entry: Entry = parse(body)?;
+            if !app.allow("own", who, 20, QUARTER) {
+                return Err(slow());
+            }
+            let person = lock(&app.desk).look(&entry.ticket, who, now);
+            let person = person.ok_or_else(|| no(StatusCode::FORBIDDEN, "ticket"))?;
+            let label = label(&entry.label);
+            let known = store().username_of_discord(&person.id).map_err(why)?;
+            match (known, entry.username) {
+                (Some(user), _) => store().login(who, &label, &user, now).map_err(why)?,
+                (None, None) => {
+                    // The ticket stays, for when the username is chosen
+                    extra.insert("suggestion".into(), json!(discord::suggestion(&person.name)));
+                    return Ok(extra);
+                }
+                (None, Some(user)) => {
+                    let user = names::tidy(&user);
+                    usable(&user)?;
+                    if !app.allow("register", ip, 5, DAY) {
+                        return Err(slow());
+                    }
+                    let (shown, kept) = codes()?;
+                    store().register_with_discord(who, &label, &user, (&person.id, &person.name), &kept, now).map_err(why)?;
+                    extra.insert("codes".into(), shown);
+                }
+            }
+            lock(&app.desk).spend(&entry.ticket);
+        }
+        // Whoever links a Discord can come in with it later: it takes the password too
+        ("POST", "/v1/account/discord-link") => {
+            let own: Own = parse(body)?;
+            if !app.allow("own", who, 10, QUARTER) {
+                return Err(slow());
+            }
+            let person = lock(&app.desk).look(&own.ticket, who, now);
+            let person = person.ok_or_else(|| no(StatusCode::FORBIDDEN, "ticket"))?;
+            prove(app, who, &Own { password: own.password, ticket: String::new(), new_password: String::new() }, now)?;
+            store().link_discord(who, &person.id, &person.name).map_err(why)?;
+            lock(&app.desk).spend(&own.ticket);
         }
         ("POST", "/v1/account/decide") => {
             let d: Decision = parse(body)?;
@@ -337,14 +440,50 @@ async fn handle(State(app): State<Arc<App>>, method: Method, uri: Uri, headers: 
         answer.insert("names".into(), json!(mine));
         answer.insert("regions".into(), json!(app.regions));
         answer.insert("account".into(), json!(account));
+        answer.insert("discord".into(), json!(app.discord.is_some()));
         yes(serde_json::Value::Object(answer))
     });
     done.await.unwrap_or_else(|_| broken())
 }
 
+#[derive(Deserialize)]
+struct Returned {
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    code: String,
+}
+
+/// The browser, back from Discord. It is not signed: all it can do is take a
+/// ticket to the PC that asked.
+async fn returned(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<Returned>) -> Response {
+    let page = |status, text: &'static str| (status, [("cache-control", "no-store")], text).into_response();
+    let ip = headers.get("x-real-ip").and_then(|v| v.to_str().ok()).unwrap_or("unknown");
+    let Some(discord) = &app.discord else { return page(StatusCode::NOT_FOUND, "Fogat") };
+    if !app.allow("returned", ip, 60, QUARTER) {
+        return page(StatusCode::TOO_MANY_REQUESTS, "Too many tries. Wait a few minutes.");
+    }
+    let Some(back) = lock(&app.desk).back(&q.state, keys::now()) else {
+        return page(StatusCode::BAD_REQUEST, "This link is no longer valid. Go back to Fogat and try again.");
+    };
+    let to = if q.code.is_empty() {
+        back.refused()
+    } else {
+        match discord.person(&q.code).await {
+            Ok(person) => lock(&app.desk).arrive(&back, person, keys::now()).unwrap_or_else(|| back.refused()),
+            Err(e) => {
+                println!("discord: {e}");
+                back.refused()
+            }
+        }
+    };
+    (StatusCode::SEE_OTHER, [("location", to.as_str()), ("cache-control", "no-store"), ("referrer-policy", "no-referrer")]).into_response()
+}
+
 fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/", get(|| async { "Fogat" }))
+        .route("/discord", get(returned))
         .route("/v1/pass", axum::routing::post(handle))
         .route("/v1/names", axum::routing::post(handle).delete(handle))
         .route("/v1/account/{what}", axum::routing::post(handle))
@@ -370,7 +509,12 @@ async fn main() -> Result<()> {
     let config: Config = serde_json::from_slice(&std::fs::read(path)?)?;
     let issuer = keys::Key::from_text(&std::fs::read_to_string(&config.issuer_key)?).context("bad issuer key")?;
     println!("issuer {}", issuer.public());
-    let app = App::new(Store::open(&config.database)?, issuer, config.regions).context("cannot hash")?;
+    // Another one can only be tried in a debug build
+    let site = std::env::var("FOGAT_TEST_DISCORD").ok().filter(|_| cfg!(debug_assertions));
+    let site = site.unwrap_or_else(|| "https://discord.com".into());
+    let discord = config.discord.map(|s| Discord::new(s, &site)).transpose().context("Discord")?;
+    println!("discord {}", if discord.is_some() { "on" } else { "off" });
+    let app = App::new(Store::open(&config.database)?, issuer, config.regions, discord).context("cannot hash")?;
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     println!("ready on {}", config.listen);
     axum::serve(listener, router(Arc::new(app)))
@@ -414,7 +558,7 @@ mod tests {
         let issuer = key();
         let public = issuer.public();
         let mia = Region { id: "mia".into(), city: "Miami".into(), host: "mia.xero.lol".into(), port: 7443 };
-        let app = Arc::new(App::new(Store::open(":memory:").unwrap(), issuer, vec![mia]).unwrap());
+        let app = Arc::new(App::new(Store::open(":memory:").unwrap(), issuer, vec![mia], None).unwrap());
         let (a, b, t) = (key(), key(), keys::now());
         let claim = |n: &str| format!(r#"{{"name":"{n}","region":"mia"}}"#);
         let (s, v) = call(&app, &a, "POST", "/v1/names", &claim("Amigos"), t).await;
@@ -437,7 +581,7 @@ mod tests {
 
     #[tokio::test]
     async fn accounts_open_with_the_right_words_only() {
-        let app = Arc::new(App::new(Store::open(":memory:").unwrap(), key(), vec![]).unwrap());
+        let app = Arc::new(App::new(Store::open(":memory:").unwrap(), key(), vec![], None).unwrap());
         let (a, b, t) = (key(), key(), keys::now());
         let send = |k, path, body: serde_json::Value| {
             let (app, body) = (app.clone(), body.to_string());
@@ -470,5 +614,118 @@ mod tests {
             last = send(&c, "/v1/account/login", words("adivinando otra vez")).await.0;
         }
         assert_eq!(last, 429);
+    }
+
+    /// Something that answers like Discord: the code is the person.
+    async fn fake_discord() -> String {
+        use axum::routing::post;
+        let who = |h: HeaderMap| async move {
+            let id = h["authorization"].to_str().unwrap().trim_start_matches("Bearer ").to_string();
+            json!({ "id": id, "username": "Ana.Lopez" }).to_string()
+        };
+        let token = |body: String| async move {
+            let code = body.split('&').find_map(|p| p.strip_prefix("code=")).unwrap().to_string();
+            if code == "bad" { Err(StatusCode::BAD_REQUEST) } else { Ok(json!({ "access_token": code }).to_string()) }
+        };
+        let site = Router::new()
+            .route("/api/v10/oauth2/token", post(token))
+            .route("/api/v10/oauth2/token/revoke", post(|| async { "{}" }))
+            .route("/api/v10/users/@me", get(who));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, site).await });
+        address
+    }
+
+    #[tokio::test]
+    async fn discord_opens_makes_and_recovers_an_account() {
+        let file = std::env::temp_dir().join(format!("fogat-discord-{}", std::process::id()));
+        std::fs::write(&file, "secret\n").unwrap();
+        let settings = discord::Settings {
+            client_id: "123".into(),
+            client_secret: file.to_string_lossy().into(),
+            redirect: "https://auth.example/discord".into(),
+        };
+        let discord = Discord::new(settings, &fake_discord().await).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let app = Arc::new(App::new(Store::open(":memory:").unwrap(), key(), vec![], Some(discord)).unwrap());
+        let (a, b, t) = (key(), key(), keys::now());
+        let send = |k, what: &str, body: serde_json::Value| {
+            let (app, path, body) = (app.clone(), format!("/v1/account/{what}"), body.to_string());
+            async move { call(&app, k, "POST", &path, &body, t).await }
+        };
+        let visit = |query: String| {
+            let app = app.clone();
+            async move {
+                let r = Request::get(format!("/discord?{query}")).body(Body::empty()).unwrap();
+                let r = router(app).oneshot(r).await.unwrap();
+                (r.status().as_u16(), r.headers().get("location").map(|l| l.to_str().unwrap().to_string()).unwrap_or_default())
+            }
+        };
+        let state = |k, path: &'static str| {
+            let asked = send(k, "discord", json!({ "port": 5000, "path": path.repeat(32) }));
+            async move {
+                let (s, v) = asked.await;
+                assert_eq!(s, 200, "{v}");
+                let url = v["url"].as_str().unwrap().to_string();
+                assert!(url.contains("scope=identify") && url.contains("client_id=123") && !url.contains("secret"));
+                url.split("state=").nth(1).unwrap().to_string()
+            }
+        };
+        let trip = |k, person: &'static str| {
+            let (state, visit) = (state(k, "a"), &visit);
+            async move {
+                let (s, to) = visit(format!("state={}&code={person}", state.await)).await;
+                assert_eq!(s, 303);
+                to.split("ticket=").nth(1).unwrap_or_default().to_string()
+            }
+        };
+
+        // A link sent to somebody else: the ticket is no use without the PC that asked
+        let ticket = trip(&a, "77").await;
+        let (s, v) = send(&b, "discord-enter", json!({ "ticket": ticket })).await;
+        assert_eq!((s, v["error"].as_str()), (403, Some("ticket")));
+
+        // New: first a username, with the same ticket, and it works only once
+        let (s, v) = send(&a, "discord-enter", json!({ "ticket": ticket })).await;
+        assert_eq!((s, v["suggestion"].as_str(), v["account"].is_null()), (200, Some("ana-lopez"), true));
+        let (s, v) = send(&a, "discord-enter", json!({ "ticket": ticket, "username": "ana" })).await;
+        assert_eq!((s, v["codes"].as_array().unwrap().len()), (200, 8));
+        assert_eq!((v["account"]["discord"].as_str(), v["account"]["has_password"].as_bool()), (Some("Ana.Lopez"), Some(false)));
+        assert_eq!(send(&a, "discord-enter", json!({ "ticket": ticket })).await.0, 403);
+        for password in ["", "tres gatos verdes"] {
+            let (s, v) = send(&b, "login", json!({ "username": "ana", "password": password })).await;
+            assert_eq!((s, v["error"].as_str()), (403, Some("credentials")));
+        }
+
+        // Another PC comes in with the same Discord
+        let (s, v) = send(&b, "discord-enter", json!({ "ticket": trip(&b, "77").await })).await;
+        assert_eq!((s, v["account"]["devices"].as_array().unwrap().len()), (200, 2));
+
+        // The only way in cannot be taken out; another person's Discord proves nothing
+        let ticket = trip(&b, "77").await;
+        let (s, v) = send(&b, "discord-unlink", json!({ "ticket": ticket })).await;
+        assert_eq!((s, v["error"].as_str()), (409, Some("discord-only")));
+        let new = "cuatro perros azules";
+        let (s, v) = send(&b, "password", json!({ "ticket": trip(&b, "88").await, "new_password": new })).await;
+        assert_eq!((s, v["error"].as_str()), (403, Some("discord-other")));
+        let ticket = trip(&b, "77").await;
+        assert_eq!(send(&b, "password", json!({ "ticket": ticket, "new_password": "corta" })).await.0, 400);
+        assert_eq!(send(&b, "password", json!({ "ticket": ticket, "new_password": new })).await.0, 200);
+        assert_eq!(send(&b, "discord-unlink", json!({ "password": new })).await.0, 200);
+
+        // Linking takes the password as well as the Discord
+        let ticket = trip(&b, "99").await;
+        let (s, v) = send(&b, "discord-link", json!({ "ticket": ticket })).await;
+        assert_eq!((s, v["error"].as_str()), (403, Some("current")));
+        let (s, v) = send(&b, "discord-link", json!({ "ticket": ticket, "password": new })).await;
+        assert_eq!((s, v["account"]["discord"].is_string(), v["discord"].as_bool()), (200, true, Some(true)));
+
+        // Saying no, a code that Discord refuses and links that were used or made up
+        assert!(visit(format!("state={}&error=access_denied", state(&a, "b").await)).await.1.ends_with("?refused=1"));
+        let used = state(&a, "c").await;
+        assert!(visit(format!("state={used}&code=bad")).await.1.ends_with("?refused=1"));
+        assert_eq!(visit(format!("state={used}&code=77")).await, (400, String::new()));
+        assert_eq!(visit("state=made-up&code=77".into()).await.0, 400);
     }
 }
