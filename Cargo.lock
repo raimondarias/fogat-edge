@@ -359,11 +359,13 @@ name = "fogat-edge"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "bytes",
  "fogat-protocol",
  "httparse",
  "quinn",
  "rcgen",
+ "ring",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -374,7 +376,7 @@ dependencies = [
 
 [[package]]
 name = "fogat-protocol"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",

@@ -1,14 +1,16 @@
 //! The PCs connected to this server.
 use crate::limits::lock;
+use crate::pace::{self, Pace};
 use crate::Shared;
 use anyhow::{bail, Context, Result};
 use fogat_protocol::frames::{self, Joiner};
 use fogat_protocol::keys::{self, Pass};
 use fogat_protocol::messages::{self, FromEdge, Open, Refusal, ToEdge};
-use fogat_protocol::names;
+use fogat_protocol::{names, ports};
 use quinn::{Connection, RecvStream, SendStream};
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering::Relaxed};
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Connections one PC may be carrying at a time.
@@ -18,6 +20,10 @@ pub struct Agent {
     pub connection: Connection,
     packet: AtomicU16,
     places: AtomicUsize,
+    /// For its ports and its maps.
+    pub pace: Pace,
+    /// Its names that have a map to show.
+    pub maps: Mutex<HashSet<String>>,
 }
 
 pub struct Place<'a>(&'a Agent);
@@ -67,13 +73,20 @@ pub async fn accept(shared: Arc<Shared>, endpoint: quinn::Endpoint) {
         tokio::spawn(async move {
             let _permit = permit;
             let Ok(Ok(connection)) = tokio::time::timeout(Duration::from_secs(10), incoming).await else { return };
-            let agent = Arc::new(Agent { connection, packet: AtomicU16::new(0), places: AtomicUsize::new(0) });
+            let agent = Arc::new(Agent {
+                connection,
+                packet: AtomicU16::new(0),
+                places: AtomicUsize::new(0),
+                pace: Pace::new(pace::RATE),
+                maps: Default::default(),
+            });
             if let Err(why) = serve(&shared, &agent).await {
                 println!("a PC left: {why:#}");
             }
             agent.connection.close(0u8.into(), b"");
             lock(&shared.names).retain(|_, a| a.id() != agent.id());
             shared.game.forget(agent.id());
+            shared.ports.forget(agent.id());
         });
     }
 }
@@ -100,11 +113,11 @@ async fn hello(shared: &Shared, agent: &Agent) -> Result<(Pass, SendStream, Recv
     bail!("refused: {refusal:?}")
 }
 
-async fn serve(shared: &Shared, agent: &Arc<Agent>) -> Result<()> {
+async fn serve(shared: &Arc<Shared>, agent: &Arc<Agent>) -> Result<()> {
     let (mut pass, _to, mut from) = tokio::time::timeout(Duration::from_secs(10), hello(shared, agent)).await??;
     let mut parts = Joiner::default();
     let messages = async {
-        let mut active: Vec<String> = Vec::new();
+        let (mut active, mut openings) = (Vec::new(), Vec::new());
         loop {
             let left = Duration::from_secs(pass.expires.saturating_sub(keys::now()));
             let next = tokio::time::timeout(left, messages::read(&mut from)).await.context("its pass ended")?;
@@ -116,11 +129,22 @@ async fn serve(shared: &Shared, agent: &Arc<Agent>) -> Result<()> {
                     }
                     pass = new;
                 }
-                ToEdge::Active { names } => active = names,
+                ToEdge::Active { names, maps, ports } => {
+                    *lock(&agent.maps) = maps.into_iter().filter(|n| pass.names.contains(n)).collect();
+                    (active, openings) = (names, ports);
+                }
                 ToEdge::Hello { .. } => bail!("greeted twice"),
             }
             active.retain(|n| pass.names.contains(n));
             active.truncate(names::PER_DEVICE);
+            // Only its own, and one kind of opening for each
+            let mut seen = HashSet::new();
+            openings.retain(|o: &ports::Opening| {
+                ports::RANGE.contains(&o.port)
+                    && pass.ports.iter().any(|p| p.port == o.port && active.contains(&p.name))
+                    && seen.insert(o.port)
+            });
+            shared.ports.set(shared, agent, &openings);
             let mut all = lock(&shared.names);
             all.retain(|n, a| a.id() != agent.id() || active.contains(n));
             for n in &active {
@@ -134,7 +158,11 @@ async fn serve(shared: &Shared, agent: &Arc<Agent>) -> Result<()> {
         loop {
             let d = agent.connection.read_datagram().await?;
             if let Some((flow, data)) = parts.add(d) {
-                shared.game.back(agent.id(), flow, &data).await;
+                if flow & ports::FLOW == 0 {
+                    shared.game.back(agent.id(), flow, &data).await;
+                } else {
+                    shared.ports.back(agent, flow, &data).await;
+                }
             }
         }
     };

@@ -83,6 +83,8 @@ fn why(p: Problem) -> Response {
         Problem::Taken => no(StatusCode::CONFLICT, "taken"),
         Problem::Limit => no(StatusCode::CONFLICT, "limit"),
         Problem::NotYours => no(StatusCode::NOT_FOUND, "missing"),
+        Problem::Ports => no(StatusCode::CONFLICT, "ports"),
+        Problem::NoPorts => no(StatusCode::CONFLICT, "no-ports"),
         Problem::User => no(StatusCode::CONFLICT, "user"),
         Problem::Linked => no(StatusCode::CONFLICT, "linked"),
         Problem::NoAccount => no(StatusCode::FORBIDDEN, "credentials"),
@@ -144,6 +146,11 @@ struct Claim {
 #[derive(Deserialize)]
 struct Release {
     name: String,
+}
+
+#[derive(Deserialize)]
+struct GivenBack {
+    port: u16,
 }
 
 #[derive(Deserialize)]
@@ -273,6 +280,18 @@ fn act(app: &App, who: &str, ip: &str, method: &Method, path: &str, body: &[u8])
                 store().claim(who, &names::tidy(&c.name), &c.region, c.instead_of.as_deref(), now).map_err(why)?;
             } else {
                 store().release(who, &parse::<Release>(body)?.name, now).map_err(why)?;
+            }
+        }
+        (_, "/v1/ports") => {
+            if !app.allow("ports", ip, 60, DAY) || !app.allow("ports", who, 40, DAY) {
+                return Err(slow());
+            }
+            if *method == Method::POST {
+                let random = secrets::random(8).and_then(|r| r.try_into().ok()).map(u64::from_be_bytes).ok_or_else(broken)?;
+                let port = store().add_port(who, &parse::<Release>(body)?.name, random, now).map_err(why)?;
+                extra.insert("port".into(), json!(port));
+            } else {
+                store().remove_port(who, parse::<GivenBack>(body)?.port).map_err(why)?;
             }
         }
         ("POST", "/v1/account/register" | "/v1/account/login" | "/v1/account/recover" | "/v1/account/ask") => {
@@ -430,20 +449,21 @@ async fn handle(State(app): State<Arc<App>>, method: Method, uri: Uri, headers: 
         };
         // Every answer brings a fresh pass with the names as they are now
         let now = keys::now();
-        let (mine, account) = {
+        let (mine, account, ports) = {
             let store = lock(&app.store);
-            match (store.of(&who, now), store.account(&who, now)) {
-                (Ok(m), Ok(a)) => (m, a),
-                (Err(p), _) | (_, Err(p)) => return why(p),
+            match (store.of(&who, now), store.account(&who, now), store.ports(&who)) {
+                (Ok(m), Ok(a), Ok(p)) => (m, a, p),
+                (Err(p), ..) | (_, Err(p), _) | (.., Err(p)) => return why(p),
             }
         };
         let expires = now + PASS_SECONDS;
-        let pass = keys::Pass { device: who, names: mine.iter().map(|n| n.0.clone()).collect(), expires };
+        let pass = keys::Pass { device: who, names: mine.iter().map(|n| n.0.clone()).collect(), ports: ports.clone(), expires };
         let Some(pass) = pass.seal(&app.issuer) else { return broken() };
         let mine: Vec<_> = mine.into_iter().map(|(name, region)| json!({ "name": name, "region": region })).collect();
         answer.insert("pass".into(), json!(pass));
         answer.insert("expires".into(), json!(expires));
         answer.insert("names".into(), json!(mine));
+        answer.insert("ports".into(), json!(ports));
         answer.insert("regions".into(), json!(app.regions));
         answer.insert("account".into(), json!(account));
         answer.insert("discord".into(), json!(app.discord.is_some()));
@@ -510,6 +530,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/discord", get(returned))
         .route("/v1/pass", axum::routing::post(handle))
         .route("/v1/names", axum::routing::post(handle).delete(handle))
+        .route("/v1/ports", axum::routing::post(handle).delete(handle))
         .route("/v1/account/{what}", axum::routing::post(handle))
         .layer(DefaultBodyLimit::max(4096))
         // Up to 1500 characters, of up to four bytes, some of them escaped

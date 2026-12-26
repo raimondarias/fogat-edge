@@ -5,16 +5,24 @@
 //! Bedrock: the game asks over HTTP, which carries the name, and gets a session.
 //! Each game packet is then matched to its session by the ICE user name inside
 //! STUN. The game stays encrypted between the player and the server.
+//!
+//! What else a server needs open, such as a voice chat, gets ports of its own.
+//! Its web map is at https://name.xero.lol/map.
 
 mod agents;
 mod bedrock;
 mod java;
 mod limits;
+mod maps;
+mod pace;
+mod ports;
 
 use agents::Agent;
 use anyhow::{Context, Result};
 use bedrock::Game;
 use limits::{lock, Limiter};
+use maps::Pages;
+use ports::Ports;
 use rustls::ServerConfig;
 use rustls_pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use serde::Deserialize;
@@ -42,6 +50,12 @@ pub struct Config {
     /// Certificate for *.xero.lol. Read again by itself when it is renewed.
     pub certificate: PathBuf,
     pub private_key: PathBuf,
+    /// Where nginx brings those who look at a map, inside this machine.
+    #[serde(default)]
+    pub maps: Option<SocketAddr>,
+    /// The digests of the pages that maps may have.
+    #[serde(default)]
+    pub pages: Option<PathBuf>,
     /// Public key of auth.xero.lol.
     pub issuer: String,
 }
@@ -62,9 +76,13 @@ const BUSY: &str = "Demasiadas conexiones. Prueba en unos segundos.\nToo many co
 
 pub(crate) struct Shared {
     issuer: String,
+    ip: IpAddr,
     /// Which PC is serving each name right now.
     names: Mutex<HashMap<String, Arc<Agent>>>,
     game: Game,
+    ports: Ports,
+    maps: Arc<Limiter>,
+    pages: RwLock<Pages>,
     java: Arc<Limiter>,
     signals: Arc<Limiter>,
     agents: Arc<Limiter>,
@@ -139,6 +157,11 @@ impl Edge {
         let ten = Duration::from_secs(10);
         let shared = Arc::new(Shared {
             issuer: config.issuer.clone(),
+            ip: config.ip,
+            ports: Default::default(),
+            // A map asks for many small files at once
+            maps: Limiter::new(ten, 1500, 48),
+            pages: RwLock::new(config.pages.as_deref().map(maps::pages).transpose()?.unwrap_or_default()),
             names: Default::default(),
             game: Game::new(udp, bedrock),
             // Generous: many players can share one address behind their operator
@@ -153,6 +176,11 @@ impl Edge {
         tasks.spawn(agents::accept(shared.clone(), endpoint.clone()));
         tasks.spawn(accept_java(shared.clone(), java));
         tasks.spawn(bedrock::accept(shared.clone(), signals));
+        if let Some(at) = config.maps {
+            anyhow::ensure!(at.ip().is_loopback(), "the maps' door is only for nginx");
+            let listener = TcpListener::bind(at).await.context("maps port")?;
+            tasks.spawn(maps::accept(shared.clone(), listener));
+        }
         let s = shared.clone();
         tasks.spawn(async move { s.game.carry().await });
         let s = shared.clone();
@@ -163,14 +191,26 @@ impl Edge {
                 s.signals.sweep();
                 s.agents.sweep();
                 s.game.sweep();
+                s.maps.sweep();
+                s.ports.visitors.sweep();
             }
         });
         let e = endpoint.clone();
         tasks.spawn(async move {
-            let stamp = |c: &Config| std::fs::metadata(&c.certificate).and_then(|m| m.modified()).ok();
-            let mut last = stamp(&config);
+            let when = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+            let stamp = |c: &Config| when(&c.certificate);
+            let listed = |c: &Config| c.pages.as_ref().and_then(when);
+            let (mut last, mut list) = (stamp(&config), listed(&config));
             loop {
                 tokio::time::sleep(Duration::from_secs(300)).await;
+                let now = listed(&config);
+                if let Some(file) = config.pages.as_deref().filter(|_| now != list) {
+                    list = now;
+                    match maps::pages(file) {
+                        Ok(p) => *shared.pages.write().unwrap_or_else(|e| e.into_inner()) = p,
+                        Err(x) => println!("the list of pages cannot be used: {x:#}"),
+                    }
+                }
                 let now = stamp(&config);
                 if now == last {
                     continue;

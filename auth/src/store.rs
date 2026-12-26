@@ -1,4 +1,4 @@
-use fogat_protocol::names;
+use fogat_protocol::{names, ports};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 /// Days a freed name waits for its owner, so nobody else can receive its players.
@@ -17,6 +17,10 @@ pub enum Problem {
     Taken,
     Limit,
     NotYours,
+    /// This name has all the ports it may have.
+    Ports,
+    /// Every port is somebody's.
+    NoPorts,
     /// The username exists.
     User,
     /// Already in an account.
@@ -92,6 +96,25 @@ fn free(c: &Connection, owner: &str, name: &str, now: u64) -> Done {
         "UPDATE names SET freed = ?3 WHERE name = ?1 AND owner = ?2 AND freed IS NULL",
         params![name, owner, now as i64],
     )?;
+    if n == 0 {
+        return Err(Problem::NotYours);
+    }
+    c.execute("DELETE FROM ports WHERE name = ?1", [name])?;
+    Ok(())
+}
+
+fn ports_of(c: &Connection, name: &str) -> Done<Vec<u16>> {
+    let mut q = c.prepare("SELECT port FROM ports WHERE name = ?1 ORDER BY port")?;
+    let rows = q.query_map([name], |r| r.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn mine(c: &Connection, device: &str, name: &str) -> Done {
+    let n: i64 = c.query_row(
+        "SELECT count(*) FROM names WHERE name = ?1 AND owner = ?2 AND freed IS NULL",
+        params![name, owner(c, device)?],
+        |r| r.get(0),
+    )?;
     if n == 0 { Err(Problem::NotYours) } else { Ok(()) }
 }
 
@@ -138,6 +161,11 @@ impl Store {
                  freed INTEGER
              ) STRICT;
              CREATE INDEX IF NOT EXISTS names_owner ON names (owner);
+             CREATE TABLE IF NOT EXISTS ports (
+                 port INTEGER PRIMARY KEY,
+                 name TEXT NOT NULL
+             ) STRICT;
+             CREATE INDEX IF NOT EXISTS ports_name ON ports (name);
              CREATE TABLE IF NOT EXISTS accounts (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  username TEXT NOT NULL UNIQUE,
@@ -192,7 +220,10 @@ impl Store {
         names::check(name).map_err(Problem::Name)?;
         let t = self.0.transaction()?;
         let me = owner(&t, device)?;
+        // A server that only changes its name keeps its ports
+        let mut kept: Vec<u16> = Vec::new();
         if let Some(old) = instead_of.filter(|o| *o != name) {
+            kept = ports_of(&t, old)?;
             free(&t, &me, old, now)?;
         }
         let holder: Option<(String, i64, Option<i64>)> = t
@@ -206,6 +237,9 @@ impl Store {
             if other != me && waiting {
                 return Err(Problem::Taken);
             }
+            if other != me {
+                t.execute("DELETE FROM ports WHERE name = ?1", [name])?;
+            }
         }
         t.execute(
             "INSERT OR REPLACE INTO names (name, owner, region, used, freed) VALUES (?1, ?2, ?3, ?4, NULL)",
@@ -214,11 +248,55 @@ impl Store {
         if count(&t, &me)? > names::PER_DEVICE {
             return Err(Problem::Limit); // the transaction is undone
         }
+        let room = ports::PER_NAME.saturating_sub(ports_of(&t, name)?.len());
+        for port in kept.into_iter().take(room) {
+            t.execute("INSERT INTO ports VALUES (?1, ?2)", params![port, name])?;
+        }
         Ok(t.commit()?)
     }
 
     pub fn release(&mut self, device: &str, name: &str, now: u64) -> Done {
         free(&self.0, &owner(&self.0, device)?, name, now)
+    }
+
+    /// The ports of the names this PC may use.
+    pub fn ports(&self, device: &str) -> Done<Vec<ports::Port>> {
+        let mut q = self.0.prepare(
+            "SELECT port, name FROM ports JOIN names USING (name) WHERE owner = ?1 AND freed IS NULL ORDER BY port",
+        )?;
+        let rows = q.query_map([owner(&self.0, device)?], |r| Ok(ports::Port { port: r.get(0)?, name: r.get(1)? }))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// A port for one of this PC's names, among those nobody has.
+    pub fn add_port(&mut self, device: &str, name: &str, random: u64, now: u64) -> Done<u16> {
+        let t = self.0.transaction()?;
+        mine(&t, device, name)?;
+        if ports_of(&t, name)?.len() >= ports::PER_NAME {
+            return Err(Problem::Ports);
+        }
+        // Those of names nobody uses any more
+        t.execute(
+            "DELETE FROM ports WHERE name NOT IN (SELECT name FROM names WHERE freed IS NULL
+             AND used + CASE WHEN owner LIKE 'a:%' THEN ?1 ELSE ?2 END > ?3)",
+            params![UNUSED_ACCOUNT as i64, UNUSED as i64, now as i64],
+        )?;
+        let used: std::collections::HashSet<u16> =
+            t.prepare("SELECT port FROM ports")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        let free: Vec<u16> = ports::RANGE.filter(|p| !used.contains(p)).collect();
+        // Not the next one: a port just given back may still have visitors
+        let port = *free.get(random as usize % free.len().max(1)).ok_or(Problem::NoPorts)?;
+        t.execute("INSERT INTO ports VALUES (?1, ?2)", params![port, name])?;
+        t.commit()?;
+        Ok(port)
+    }
+
+    pub fn remove_port(&mut self, device: &str, port: u16) -> Done {
+        let n = self.0.execute(
+            "DELETE FROM ports WHERE port = ?1 AND name IN (SELECT name FROM names WHERE owner = ?2 AND freed IS NULL)",
+            params![port, owner(&self.0, device)?],
+        )?;
+        if n == 0 { Err(Problem::NotYours) } else { Ok(()) }
     }
 
     pub fn account(&self, device: &str, now: u64) -> Done<Option<Account>> {
@@ -418,6 +496,43 @@ mod tests {
 
     fn mine(s: &Store, d: &str) -> Vec<String> {
         s.of(d, HOLD).unwrap().into_iter().map(|n| n.0).collect()
+    }
+
+    #[test]
+    fn ports_follow_their_name() {
+        let mut s = Store::open(":memory:").unwrap();
+        let of = |s: &Store, d: &str| s.ports(d).unwrap().into_iter().map(|p| p.port).collect::<Vec<_>>();
+        s.claim("a", "uno", "mia", None, 0).unwrap();
+        s.claim("b", "dos", "mia", None, 0).unwrap();
+        assert!(matches!(s.add_port("b", "uno", 0, 1), Err(Problem::NotYours)));
+        // The same luck never gives the same port twice
+        let all: Vec<u16> = (0..3).map(|_| s.add_port("a", "uno", 5, 1).unwrap()).collect();
+        assert_eq!(of(&s, "a").len(), 3);
+        assert!(all.iter().all(|p| ports::RANGE.contains(p)));
+        assert!(matches!(s.add_port("a", "uno", 5, 1), Err(Problem::Ports)));
+        assert!(matches!(s.remove_port("b", all[0]), Err(Problem::NotYours)));
+        s.remove_port("a", all[0]).unwrap();
+        // With another name it is still the same server
+        s.claim("a", "otro", "mia", Some("uno"), 2).unwrap();
+        assert_eq!(of(&s, "a"), all[1..].iter().copied().collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>());
+        s.release("a", "otro", 3).unwrap();
+        assert!(of(&s, "a").is_empty());
+        // Whoever takes a name that was abandoned does not get its ports
+        s.add_port("b", "dos", 0, 1).unwrap();
+        s.claim("a", "dos", "mia", None, UNUSED + 1).unwrap();
+        assert!(of(&s, "a").is_empty() && of(&s, "b").is_empty());
+    }
+
+    #[test]
+    fn full_and_abandoned_ports() {
+        let mut s = Store::open(":memory:").unwrap();
+        s.claim("a", "uno", "mia", None, 0).unwrap();
+        s.claim("b", "dos", "mia", None, UNUSED).unwrap();
+        for p in ports::RANGE {
+            s.0.execute("INSERT INTO ports VALUES (?1, 'uno')", [p]).unwrap();
+        }
+        assert!(matches!(s.add_port("b", "dos", 9, 1), Err(Problem::NoPorts)));
+        assert_eq!(s.add_port("b", "dos", 9, UNUSED + 1).unwrap(), 27009);
     }
 
     #[test]

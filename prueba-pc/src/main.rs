@@ -1,6 +1,8 @@
 //! Plays the part of a PC with Fogat, with a key that lasts as long as the program.
 //! pc <auth url> <root.der> <name> <java port> <bedrock port> [blocked ip]
-use fogat_tunnel::xero::{Target, XeroTunnel};
+//! MAP=<port> shares a map and OWN=<port> opens a port of its own for that one,
+//! which is given back when a line arrives on the input.
+use fogat_tunnel::xero::{Forward, Target, XeroTunnel};
 use fogat_tunnel::{KeyStore, TunnelError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -34,10 +36,36 @@ async fn main() {
         Err(e) => return println!("{}: {e}", a[2]),
     };
     let blocked = a.get(5).map(|i| i.parse().unwrap()).into_iter().collect();
-    let target = Target { java: a[3].parse().ok(), bedrock: a[4].parse().ok(), blocked };
-    t.serve(&name, target).await.unwrap();
-    let mut was = false;
+    let target = Target { java: a[3].parse().ok(), bedrock: a[4].parse().ok(), blocked, ..Target::default() };
+    let mut target = target;
+    let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u16>().ok());
+    target.map = env("MAP");
+    if let Some(local) = env("OWN") {
+        let public = t.add_port(&name).await.unwrap();
+        println!("port {public}");
+        target.ports.push(Forward { public, local, tcp: true, udp: true });
+    }
+    t.serve(&name, target.clone()).await.unwrap();
+    let (line, mut asked) = tokio::sync::mpsc::channel(1);
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        if std::io::stdin().read_line(&mut text).is_ok_and(|n| n > 0) {
+            let _ = line.blocking_send(());
+        }
+    });
+    let (mut was, mut why) = (false, None);
     loop {
+        if asked.try_recv().is_ok() {
+            for f in std::mem::take(&mut target.ports) {
+                t.remove_port(f.public).await.unwrap();
+            }
+            t.serve(&name, target.clone()).await.unwrap();
+            println!("given back");
+        }
+        if t.last_error() != why {
+            why = t.last_error();
+            println!("error {why:?}");
+        }
         let on = t.is_online(&name);
         if on != was {
             println!("{name} online={on} {:?}", t.last_error());

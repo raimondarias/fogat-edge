@@ -76,7 +76,8 @@ impl Table {
         let agent = s.agent.clone();
         // The same player joining again, maybe another server
         self.drop_flow(from);
-        self.next = self.next.wrapping_add(1);
+        // The other half is for ports
+        self.next = self.next.wrapping_add(1) & !fogat_protocol::ports::FLOW;
         let id = self.next;
         self.players.insert(id, (from, agent.id()));
         self.flows.insert(from, Flow { id, ufrag: ufrag.to_string(), agent: agent.clone(), last: Instant::now() });
