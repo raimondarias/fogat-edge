@@ -8,13 +8,13 @@ publish = false
 fogat-protocol = { path = "../../Fogat/crates/fogat-protocol" }
 anyhow = "1"
 argon2 = { version = "0.5", features = ["std"] }
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "multipart"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal", "sync", "time"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

@@ -9,7 +9,7 @@ mod store;
 use anyhow::{Context, Result};
 use axum::extract::Query;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Multipart, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -21,6 +21,7 @@ use serde_json::json;
 use secrets::Meter;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use store::{Problem, Store};
+use std::time::Duration;
 use tokio::sync::Semaphore;
 
 const PASS_SECONDS: u64 = 3600;
@@ -55,6 +56,8 @@ struct App {
     meter: Mutex<Meter>,
     /// Checking a password takes memory on purpose: two at a time.
     hashing: Semaphore,
+    /// Comments with files being read at once.
+    uploads: Semaphore,
     /// Checked when the user does not exist, to take the same time.
     decoy: String,
     /// Without it, everything but Discord works.
@@ -107,6 +110,7 @@ impl App {
             regions,
             meter: Default::default(),
             hashing: Semaphore::new(2),
+            uploads: Semaphore::new(4),
             decoy: secrets::hash("nobody has this one")?,
             discord,
             desk: Default::default(),
@@ -510,7 +514,6 @@ async fn returned(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Que
 /// abuse is how many each address may send, and all of them together.
 async fn comment(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
     let Some(channel) = &app.feedback else { return no(StatusCode::NOT_FOUND, "feedback-off") };
-    let ip = headers.get("x-real-ip").and_then(|v| v.to_str().ok()).unwrap_or("unknown");
     let comment: feedback::Comment = match parse(&body) {
         Ok(c) => c,
         Err(r) => return r,
@@ -518,10 +521,46 @@ async fn comment(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -
     if !comment.is_sane() {
         return no(StatusCode::BAD_REQUEST, "request");
     }
-    if !app.allow("comment", ip, 3, QUARTER) || !app.allow("comments", ip, 10, DAY) || !app.allow("comments", "everyone", 300, DAY) {
+    if !may_comment(&app, &headers) {
         return slow();
     }
-    if channel.send(&comment, keys::now()).await { yes(json!({})) } else { no(StatusCode::BAD_GATEWAY, "server") }
+    if channel.send(&comment, Vec::new(), keys::now()).await { yes(json!({})) } else { no(StatusCode::BAD_GATEWAY, "server") }
+}
+
+fn may_comment(app: &App, headers: &HeaderMap) -> bool {
+    let ip = headers.get("x-real-ip").and_then(|v| v.to_str().ok()).unwrap_or("unknown");
+    app.allow("comment", ip, 3, QUARTER) && app.allow("comments", ip, 10, DAY) && app.allow("comments", "everyone", 300, DAY)
+}
+
+/// The same with files: `comment` first, and then up to four `file`.
+async fn comment_with_files(State(app): State<Arc<App>>, headers: HeaderMap, mut form: Multipart) -> Response {
+    let Some(channel) = &app.feedback else { return no(StatusCode::NOT_FOUND, "feedback-off") };
+    // Before reading any of it: they are kept in memory
+    if !may_comment(&app, &headers) {
+        return slow();
+    }
+    let Ok(_place) = app.uploads.try_acquire() else { return slow() };
+    let bad = || no(StatusCode::BAD_REQUEST, "request");
+    let read = async {
+        let first = form.next_field().await.ok()??;
+        if first.name() != Some("comment") {
+            return None;
+        }
+        let comment: feedback::Comment = serde_json::from_slice(&first.bytes().await.ok()?).ok()?;
+        let (mut files, mut total) = (Vec::new(), 0);
+        while let Some(field) = form.next_field().await.ok()? {
+            let name = field.file_name()?.to_string();
+            let bytes = field.bytes().await.ok()?;
+            total += bytes.len();
+            if files.len() == feedback::MOST_FILES || total > feedback::MOST_BYTES {
+                return None;
+            }
+            files.push(feedback::Attached::new(files.len(), &name, bytes.to_vec())?);
+        }
+        comment.is_sane().then_some((comment, files))
+    };
+    let Ok(Some((comment, files))) = tokio::time::timeout(Duration::from_secs(60), read).await else { return bad() };
+    if channel.send(&comment, files, keys::now()).await { yes(json!({})) } else { no(StatusCode::BAD_GATEWAY, "server") }
 }
 
 fn router(app: Arc<App>) -> Router {
@@ -535,6 +574,10 @@ fn router(app: Arc<App>) -> Router {
         .layer(DefaultBodyLimit::max(4096))
         // Up to 1500 characters, of up to four bytes, some of them escaped
         .route("/v1/feedback", axum::routing::post(comment).layer(DefaultBodyLimit::max(16384)))
+        .route(
+            "/v1/feedback/files",
+            axum::routing::post(comment_with_files).layer(DefaultBodyLimit::max(feedback::MOST_BYTES + 65536)),
+        )
         .with_state(app)
 }
 
@@ -610,9 +653,10 @@ mod tests {
         let kept = got.clone();
         let site = Router::new().route("/hook", axum::routing::post(move |uri: Uri, body: Bytes| async move {
             assert_eq!(uri.query(), Some("with_components=true"));
-            lock(&kept).push(serde_json::from_slice(&body).unwrap());
+            // With files it is a form, whose message is the first part
+            lock(&kept).push(serde_json::from_slice(&body).unwrap_or_else(|_| json!(body.len())));
             StatusCode::NO_CONTENT
-        }));
+        }).layer(DefaultBodyLimit::disable()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("http://{}/hook", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, site).await });
@@ -628,8 +672,29 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(send(app.clone(), good.clone()).await, 200);
         }
-        assert_eq!(send(app, good.clone()).await, 429);
+        assert_eq!(send(app.clone(), good.clone()).await, 429);
         assert_eq!(lock(&got).len(), 3);
+
+        let files = |ip: &'static str, app: Arc<App>, files: Vec<(&'static str, Vec<u8>)>| {
+            let mut body = format!("--x\r\ncontent-disposition: form-data; name=\"comment\"\r\n\r\n{good}\r\n").into_bytes();
+            for (name, bytes) in files {
+                body.extend(format!("--x\r\ncontent-disposition: form-data; name=\"file\"; filename=\"{name}\"\r\n\r\n").into_bytes());
+                body.extend(bytes);
+                body.extend(b"\r\n");
+            }
+            body.extend(b"--x--\r\n");
+            async move {
+                let r = Request::post("/v1/feedback/files").header("x-real-ip", ip).header("content-type", "multipart/form-data; boundary=x");
+                router(app).oneshot(r.body(Body::from(body)).unwrap()).await.unwrap().status().as_u16()
+            }
+        };
+        let text = |n: usize| vec![b'a'; n];
+        assert_eq!(files("a", app.clone(), vec![("a.log", text(5)), ("b.txt", text(4 << 20))]).await, 200);
+        assert_eq!(files("a", app.clone(), vec![("a.exe", text(5))]).await, 400);
+        assert_eq!(files("a", app.clone(), vec![("a.log", text(5)); 5]).await, 400);
+        assert_eq!(files("a", app.clone(), vec![]).await, 429);
+        assert_eq!(files("b", app.clone(), vec![("a.log", text(5 << 20)), ("b.log", text(4 << 20))]).await, 400, "too much");
+        assert_eq!(lock(&got).len(), 4);
         let off = Arc::new(App::new(Store::open(":memory:").unwrap(), key(), vec![], None).unwrap());
         assert_eq!(send(off, good).await, 404);
     }

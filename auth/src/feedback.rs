@@ -7,6 +7,10 @@ use std::time::Duration;
 const LEAST: usize = 10;
 /// Escaped it can double, and Discord takes 4000 in a whole message.
 const MOST: usize = 1500;
+pub const MOST_FILES: usize = 4;
+/// All of them together: Discord takes 10 MB in a message.
+pub const MOST_BYTES: usize = 8 * 1024 * 1024;
+const TEXTS: [&str; 9] = ["txt", "log", "json", "yml", "yaml", "toml", "properties", "cfg", "conf"];
 const ICON: &str = "https://app.xero.lol/icon-192.png";
 
 #[derive(Clone, Copy, Deserialize)]
@@ -42,6 +46,34 @@ fn plain(text: &str) -> String {
     out
 }
 
+/// An image, a text or a zip that somebody sends along.
+pub struct Attached {
+    name: String,
+    image: bool,
+    bytes: Vec<u8>,
+}
+
+impl Attached {
+    /// Nothing that is not what its name says, and no name Discord could
+    /// read as something else. `index` keeps two equal names apart.
+    pub fn new(index: usize, name: &str, bytes: Vec<u8>) -> Option<Self> {
+        let (stem, kind) = name.rsplit_once('.')?;
+        let kind = kind.to_ascii_lowercase();
+        let image = match kind.as_str() {
+            "png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "jpg" | "jpeg" => bytes.starts_with(b"\xff\xd8\xff"),
+            "gif" => bytes.starts_with(b"GIF8"),
+            "webp" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
+            _ => false,
+        };
+        let fits = image
+            || (kind == "zip" && bytes.starts_with(b"PK"))
+            || (TEXTS.contains(&kind.as_str()) && !bytes.is_empty() && !bytes.contains(&0));
+        let stem: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).take(40).collect();
+        fits.then(|| Self { name: format!("{}-{stem}.{kind}", index + 1), image, bytes })
+    }
+}
+
 fn short(text: &str) -> String {
     let t: String = text.chars().filter(|c| !c.is_control()).take(60).collect();
     if t.trim().is_empty() { "?".into() } else { plain(t.trim()) }
@@ -54,7 +86,7 @@ impl Comment {
     }
 
     /// Made with Discord's own components instead of an embed.
-    fn message(&self, now: u64) -> Value {
+    fn message(&self, files: &[Attached], now: u64) -> Value {
         let (title, color) = match self.kind {
             Kind::Bug => ("🐞  Error", 0xE5484D),
             Kind::Idea => ("💡  Sugerencia", 0xFFB020),
@@ -69,6 +101,23 @@ impl Comment {
             short(&self.system),
             short(&self.language)
         );
+        let place = |f: &Attached| json!({ "url": format!("attachment://{}", f.name) });
+        let mut parts = vec![
+            json!({
+                "type": 9,
+                "components": [{ "type": 10, "content": format!("## {title}\n{about}") }],
+                "accessory": { "type": 11, "media": { "url": ICON } }
+            }),
+            json!({ "type": 14, "divider": true, "spacing": 2 }),
+            json!({ "type": 10, "content": text.join("\n") }),
+        ];
+        let images: Vec<Value> = files.iter().filter(|f| f.image).map(|f| json!({ "media": place(f) })).collect();
+        if !images.is_empty() {
+            parts.push(json!({ "type": 12, "items": images }));
+        }
+        parts.extend(files.iter().filter(|f| !f.image).map(|f| json!({ "type": 13, "file": place(f) })));
+        parts.push(json!({ "type": 14, "divider": true, "spacing": 1 }));
+        parts.push(json!({ "type": 10, "content": format!("-# Enviado desde Fogat · <t:{now}:f>") }));
         json!({
             "username": "Fogat",
             "avatar_url": ICON,
@@ -77,17 +126,7 @@ impl Comment {
             "components": [{
                 "type": 17,
                 "accent_color": color,
-                "components": [
-                    {
-                        "type": 9,
-                        "components": [{ "type": 10, "content": format!("## {title}\n{about}") }],
-                        "accessory": { "type": 11, "media": { "url": ICON } }
-                    },
-                    { "type": 14, "divider": true, "spacing": 2 },
-                    { "type": 10, "content": text.join("\n") },
-                    { "type": 14, "divider": true, "spacing": 1 },
-                    { "type": 10, "content": format!("-# Enviado desde Fogat · <t:{now}:f>") }
-                ]
+                "components": parts
             }]
         })
     }
@@ -112,8 +151,19 @@ impl Channel {
         Some(Self { address: format!("{address}?with_components=true"), http })
     }
 
-    pub async fn send(&self, comment: &Comment, now: u64) -> bool {
-        match self.http.post(&self.address).json(&comment.message(now)).send().await {
+    pub async fn send(&self, comment: &Comment, files: Vec<Attached>, now: u64) -> bool {
+        let message = comment.message(&files, now);
+        let post = self.http.post(&self.address);
+        let post = if files.is_empty() {
+            post.json(&message)
+        } else {
+            let mut form = reqwest::multipart::Form::new().text("payload_json", message.to_string());
+            for (i, file) in files.into_iter().enumerate() {
+                form = form.part(format!("files[{i}]"), reqwest::multipart::Part::bytes(file.bytes).file_name(file.name));
+            }
+            post.multipart(form).timeout(Duration::from_secs(40))
+        };
+        match post.send().await {
             Ok(r) if r.status().is_success() => true,
             // Never the error itself: it carries the address
             Ok(r) => {
@@ -138,7 +188,7 @@ mod tests {
 
     #[test]
     fn what_is_written_cannot_become_a_link_or_a_heading() {
-        let v = comment("# hola [aquí](https://x.y) **<@1>**\n\n- otra").message(5);
+        let v = comment("# hola [aquí](https://x.y) **<@1>**\n\n- otra").message(&[], 5);
         let text = v["components"][0]["components"][2]["content"].as_str().unwrap();
         assert_eq!(text, "> \\# hola \\[aquí\\]\\(https\\://x.y\\) \\*\\*\\<\\@1\\>\\*\\*\n> \n> \\- otra");
         assert_eq!(v["allowed_mentions"], json!({ "parse": [] }));
@@ -149,10 +199,26 @@ mod tests {
     fn neither_empty_nor_endless() {
         assert!(comment("se cierra solo al abrir").is_sane());
         assert!(!comment("   no       ").is_sane() && !comment(&"a".repeat(1501)).is_sane());
-        let long = comment(&"#".repeat(1500)).message(0);
+        let long = comment(&"#".repeat(1500)).message(&[], 0);
         let all: usize = long["components"][0]["components"].as_array().unwrap().iter().map(|c| c["content"].as_str().unwrap_or("").chars().count()).sum();
         assert!(all < 3800, "{all}");
         assert!(serde_json::from_value::<Comment>(json!({ "kind": "bug", "text": "x", "url": "y" })).is_err());
+    }
+
+    #[test]
+    fn files_are_what_they_say() {
+        let png = b"\x89PNG\r\n\x1a\n....".to_vec();
+        let image = Attached::new(0, "Captura de pantalla @here.PNG", png.clone()).unwrap();
+        assert_eq!((image.name.as_str(), image.image), ("1-Captura_de_pantalla__here.png", true));
+        let log = Attached::new(1, "../../latest.log", b"[INFO] hi".to_vec()).unwrap();
+        assert_eq!((log.name.as_str(), log.image), ("2-______latest.log", false));
+        for (name, bytes) in [("a.exe", png.clone()), ("a.png", b"MZ".to_vec()), ("a.log", vec![1, 0, 2]), ("a.html", b"<p>".to_vec()), ("png", png), ("a.txt", vec![])] {
+            assert!(Attached::new(0, name, bytes).is_none(), "{name}");
+        }
+        let v = comment("mira esta captura").message(&[image, log], 0);
+        let parts = v["components"][0]["components"].as_array().unwrap().clone();
+        assert_eq!(parts[3]["items"][0]["media"]["url"], "attachment://1-Captura_de_pantalla__here.png");
+        assert_eq!(parts[4]["file"]["url"], "attachment://2-______latest.log");
     }
 
     #[test]

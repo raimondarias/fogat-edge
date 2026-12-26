@@ -49,6 +49,14 @@ server {
     ssl_certificate_key /etc/letsencrypt/live/fogat-$ZONE/privkey.pem;
     access_log off;
     client_max_body_size 8k;
+    # What people attach to a comment
+    location = /v1/feedback/files {
+        client_max_body_size 9m;
+        proxy_pass http://127.0.0.1:7480;
+        proxy_read_timeout 90s;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header Host \$host;
+    }
     location / {
         proxy_pass http://127.0.0.1:7480;
         proxy_set_header X-Real-IP \$remote_addr;
