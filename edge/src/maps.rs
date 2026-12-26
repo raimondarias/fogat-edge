@@ -23,6 +23,12 @@ const LONGEST_PAGE: u64 = 4 * 1024 * 1024;
 const OFF: &str = "This map is not available: its server is off or does not share one.\nEste mapa no esta disponible: su servidor esta apagado o no comparte ninguno.\n";
 const UNKNOWN: &str = "This version of the map is not supported yet.\nEsta version del mapa todavia no es compatible.\n";
 
+/// Dynmap writes this one as it runs, so no digest can know it. It only says
+/// where its data is, and that is said here: the PC is not asked.
+const DYNMAP_SETTINGS: &str = "standalone/config.js";
+const DYNMAP_URLS: &str = "var config = { url: { configuration: 'up/configuration', update: 'up/world/{world}/{timestamp}', \
+sendmessage: 'up/sendmessage', login: 'up/login', register: 'up/register', tiles: 'tiles/', markers: 'tiles/' } };\n";
+
 pub type Pages = HashSet<[u8; 32]>;
 
 /// One SHA-256 per line, in hexadecimal.
@@ -179,6 +185,16 @@ async fn answer(shared: &Shared, s: &mut TcpStream, asked: Asked) -> Result<()> 
     }
     let Some(path) = inside(&asked.target).map(str::to_string) else { return say(s, 404, "", OFF).await };
     let (kind, active) = kind(&path);
+    if path == DYNMAP_SETTINGS {
+        let head = format!(
+            "HTTP/1.1 200 -\r\nContent-Type: {kind}\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\n\
+             Cache-Control: max-age=600\r\nConnection: close\r\n\r\n{}",
+            DYNMAP_URLS.len(),
+            if asked.head { "" } else { DYNMAP_URLS }
+        );
+        s.write_all(head.as_bytes()).await?;
+        return Ok(s.shutdown().await?);
+    }
     let Some(_place) = agent.enter() else { return say(s, 503, "Retry-After: 5\r\n", "").await };
     // What has to be checked cannot come compressed, nor be taken as known
     let open = Open::Map {

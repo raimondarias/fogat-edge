@@ -92,6 +92,7 @@ try:
     r=get("/map/"); ok("the page",r[0]==200 and r[1]["content-type"].startswith("text/html") and "form-action 'none'" in r[1]["content-security-policy"] and r[2]==pathlib.Path(BLUE,"index.html").read_bytes(),r[:2])
     js=next(pathlib.Path(BLUE,"assets").glob("*.js")); r=get(f"/map/assets/{js.name}?x=1"); ok("its script, whole",r[0]==200 and r[2]==js.read_bytes()); ok("nothing after ? reaches the PC",asked[-1][0]==f"/assets/{js.name}",asked[-1][0])
     r=get("/map/js/map.js"); ok("Dynmap's script",r[0]==200)
+    r=get("/map/standalone/config.js?_=1"); ok("Dynmap's settings, never the PC's",r[0]==200 and b"tiles: 'tiles/'" in r[2] and "standalone" not in asked[-1][0],r)
     r=get("/map/evil.html"); ok("a page that is not theirs",r[0]==403 and b"password" not in r[2],r)
     r=get("/map/evil.json"); ok("a page in disguise is only data",r[1]["content-type"]=="application/json" and "set-cookie" not in r[1] and "sandbox" in r[1]["content-security-policy"],r)
     ok("never sent elsewhere",get("/map/away.json")[0]==502)
