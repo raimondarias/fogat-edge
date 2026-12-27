@@ -51,6 +51,7 @@ s = os.stat(p); open(p + ".new", "w").write(json.dumps(c, indent=2) + "\n"); os.
 P
 systemctl restart fogat-edge; sleep 1; systemctl is-active -q fogat-edge || { cp -p /etc/fogat/edge.json.before-maps /etc/fogat/edge.json; systemctl restart fogat-edge; echo "The edge does not accept it; everything is as it was."; exit 1; }
 
+install -d -m 755 /etc/nginx/fogat-names
 SITE=/etc/nginx/sites-available/maps.$ZONE.conf
 cat > "$SITE" <<N
 # Exact names, such as auth.$ZONE, come before this one.
@@ -68,6 +69,8 @@ server {
     ssl_certificate_key /etc/letsencrypt/live/fogat-$ZONE/privkey.pem;
     access_log off;
     client_max_body_size 1k;
+    # The files of the invitation page, once join.sh has run
+    include /etc/nginx/fogat-names/*.conf;
     location / {
         proxy_pass http://127.0.0.1:7481;
         proxy_set_header Host \$host;

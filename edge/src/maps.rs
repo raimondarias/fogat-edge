@@ -1,5 +1,6 @@
 //! https://name.xero.lol/map: the web map of a server, only to be looked at.
-//! And https://name.xero.lol, that takes a friend to the invitation page.
+//! And the data and pictures of the invitation at https://name.xero.lol, whose
+//! page is made of our own files: nginx serves them (deploy/join.sh).
 //!
 //! Anybody can change their own Fogat, and a page that could say anything here
 //! would soon ask for passwords in the name of xero.lol. So the pages, scripts
@@ -10,6 +11,7 @@ use crate::limits::lock;
 use crate::Shared;
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use fogat_protocol::design;
 use fogat_protocol::invite::{Invitation, PAGE};
 use fogat_protocol::messages::{self, MapReply, Open, Reply};
 use fogat_protocol::names;
@@ -100,7 +102,7 @@ fn policy(page: &[u8]) -> String {
     format!(
         "default-src 'none'; script-src 'self'{own}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; \
          font-src 'self' data:; connect-src 'self' data: blob:; worker-src 'self' blob:; manifest-src 'self'; \
-         form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
+         form-action 'none'; base-uri 'none'; frame-ancestors 'self'"
     )
 }
 
@@ -194,12 +196,46 @@ async fn invitation(shared: &Shared, host: &str) -> Option<String> {
     serde_json::to_string(&invitation).ok()
 }
 
+/// A picture of the invitation. Whatever the PC sends, the browser only gets it
+/// if it is a picture, and as such.
+async fn picture(shared: &Shared, s: &mut TcpStream, asked: &Asked) -> Result<()> {
+    let image = asked.target.strip_prefix("/invite/").filter(|i| design::is_image(i));
+    let (Some(image), Some((name, agent))) = (image, shared.find(&asked.host)) else {
+        return say(s, 404, "", "").await;
+    };
+    // It is named after what it has inside: the one it has is still the same
+    let etag = format!("\"{image}\"");
+    if asked.etag.as_deref() == Some(&etag) {
+        return say(s, 304, "", "").await;
+    }
+    let Some(_place) = agent.enter() else { return say(s, 503, "Retry-After: 5\r\n", "").await };
+    let got = tokio::time::timeout(Duration::from_secs(30), async {
+        let (_to, mut back) = agent.open(&Open::InviteImage { name, image: image.to_string() }).await?;
+        let reply: MapReply = messages::read(&mut back).await?;
+        let mut bytes = Vec::new();
+        if reply.status == 200 {
+            (&mut back).take(design::LARGEST_IMAGE as u64 + 1).read_to_end(&mut bytes).await?;
+        }
+        anyhow::Ok(bytes)
+    });
+    let bytes = got.await.ok().and_then(Result::ok).unwrap_or_default();
+    let kind = design::image_type(image, &bytes).filter(|_| bytes.len() <= design::LARGEST_IMAGE);
+    let Some(kind) = kind else { return say(s, 404, "", "").await };
+    let head = format!(
+        "HTTP/1.1 200 -\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nETag: {etag}\r\nCache-Control: max-age=86400\r\n\
+         X-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\n\
+         Content-Security-Policy: default-src 'none'; sandbox\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    );
+    s.write_all(head.as_bytes()).await?;
+    if !asked.head {
+        agent.pace.copy(&mut bytes.as_slice(), s).await?;
+    }
+    Ok(s.shutdown().await?)
+}
+
 async fn answer(shared: &Shared, s: &mut TcpStream, asked: Asked) -> Result<()> {
     match asked.target.split(['?', '#']).next() {
-        Some("/") => {
-            let Some(name) = names::from_host(&asked.host) else { return say(s, 404, "", OFF).await };
-            return say(s, 302, &format!("Location: https://{PAGE}.{}/#{name}\r\n", names::DOMAIN), "").await;
-        }
         Some("/invite.json") => {
             let page = format!("Access-Control-Allow-Origin: https://{PAGE}.{}\r\nVary: Origin\r\n", names::DOMAIN);
             return match invitation(shared, &asked.host).await {
@@ -207,6 +243,7 @@ async fn answer(shared: &Shared, s: &mut TcpStream, asked: Asked) -> Result<()> 
                 None => say(s, 404, &page, "").await,
             };
         }
+        Some(path) if path.starts_with("/invite/") => return picture(shared, s, &asked).await,
         _ => {}
     }
     let found = shared.find(&asked.host).filter(|(name, agent)| lock(&agent.maps).contains(name));

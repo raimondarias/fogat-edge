@@ -84,7 +84,7 @@ Found a hole? Please tell us in private, through
 
 | Folder | |
 |---|---|
-| `edge` | Takes players to the right computer: Java, Bedrock, ports, maps and invitations |
+| `edge` | Takes players to the right computer: Java, Bedrock, ports, maps and the data and pictures of invitations |
 | `auth` | Names, ports and the optional account |
 | `relay` | Joins each computer with its phones |
 | `deploy` | How it is installed on the server |

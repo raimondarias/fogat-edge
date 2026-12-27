@@ -51,7 +51,8 @@ for f in(tcp,udp): threading.Thread(target=f,daemon=True).start()
 def late(*_): raise SystemExit("took too long: "+open("edge.log").read())
 signal.signal(signal.SIGALRM,late); signal.alarm(50)
 procs=[subprocess.Popen([f"{BIN}/fogat-auth","auth.json"],stdout=open("auth.log","w"),stderr=subprocess.STDOUT),subprocess.Popen([f"{BIN}/fogat-edge","edge.json"],stdout=open("edge.log","w"),stderr=subprocess.STDOUT)]
-INVITE={"name":"My\nserver","kind":"Fabric","version":"1.21.1","loader":"\"><script>","java":"sample.xero.lol","mods":["AANobbMI","../x"],"others":["Mine"],"extra":"x"}
+PNG="0123456789abcdef0123456789abcdef.png"; JPG=PNG.replace("png","jpg"); picture=b"\x89PNG\r\n\x1a\n"+os.urandom(300_000); open("picture","wb").write(picture)
+INVITE={"name":"My\nserver","kind":"Fabric","version":"1.21.1","loader":"\"><script>","java":"sample.xero.lol","mods":["AANobbMI","../x"],"others":["Mine"],"extra":"x","map":True,"players":{"online":3},"design":{"accent":"red;","banner":PNG,"title":"Hi\u202e","blocks":[{"kind":"html","text":"<script>"},{"kind":"links","links":[{"label":"x","url":"javascript:1"}]}]}}
 bad=0
 def ok(what,yes,more=""):
     global bad; bad+=not yes; print("ok  " if yes else "FAIL",what,more if not yes else "")
@@ -61,7 +62,7 @@ def get(path,method="GET",host="sample.xero.lol",**h):
     r=c.getresponse(); return r.status,{k.lower():v for k,v in r.getheaders()},r.read()
 try:
     time.sleep(1)
-    pc=subprocess.Popen([PC,"http://127.0.0.1:37480","ca.der","sample","1","1"],env={**os.environ,"INVITE":json.dumps(INVITE),"MAP":str(web.server_port),"OWN":str(LOCAL)},stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True); procs.append(pc)
+    pc=subprocess.Popen([PC,"http://127.0.0.1:37480","ca.der","sample","1","1"],env={**os.environ,"INVITE":json.dumps(INVITE),"PICTURE":"picture","MAP":str(web.server_port),"OWN":str(LOCAL)},stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True); procs.append(pc)
     port=None
     for line in pc.stdout:
         if line.startswith("port"): port=int(line.split()[1])
@@ -103,10 +104,15 @@ try:
     ok("HEAD",get("/map/",method="HEAD")[2]==b""); ok("no POST",get("/map/",method="POST")[0]==400)
     ok("not outside",[get(p)[0] for p in("/map/../x","/map/%2e%2e/x","/other")]==[404]*3)
     # invitations
-    r=get("/"); ok("a friend goes to our page",r[0]==302 and r[1]["location"]=="https://join.xero.lol/#sample",r)
-    r=get("/",host="evil.example"); ok("only for our names",r[0]==404 and "location" not in r[1],r)
+    ok("the page itself is not here",get("/")[0]==404)
     r=get("/invite.json"); said=json.loads(r[2]); ok("what the PC says, tidied",r[0]==200 and r[1]["content-type"].startswith("text/plain") and r[1]["access-control-allow-origin"]=="https://join.xero.lol" and said["name"]=="Myserver" and said["loader"] is None and said["mods"]==["AANobbMI"] and "extra" not in said,r)
     r=get("/invite.json",host="otra.xero.lol"); ok("a server that is off",r[0]==404 and "access-control-allow-origin" in r[1],r)
+    d=said["design"]; ok("its design, tidied",d["accent"]=="#ff6b1a" and d["banner"]==PNG and d["title"]=="Hi" and d["blocks"]==[{"kind":"links","title":"","links":[]},{"kind":"join"}] and said["players"]=={"online":3,"most":None} and said["map"],d)
+    r=get("/invite/"+PNG); ok("a picture",r[0]==200 and r[1]["content-type"]=="image/png" and "sandbox" in r[1]["content-security-policy"] and r[2]==picture,r[:2]); tag=r[1]["etag"]
+    ok("it had the picture",get("/invite/"+PNG,If_None_Match=tag)[0]==304); ok("HEAD of a picture",get("/invite/"+PNG,method="HEAD")[2]==b"")
+    ok("only pictures",[get("/invite/"+p)[0] for p in(JPG,"x.svg","../map/",PNG+"/x","")]==[404]*5); open("picture","wb").write(b"<script>alert(1)</script>"); ok("a page in disguise of picture",get("/invite/"+PNG)[0]==404)
+    open("picture","wb").write(b"\x89PNG\r\n\x1a\n"+bytes(1536*1024)); ok("a picture too large",get("/invite/"+PNG)[0]==404)
+    ok("a picture of a server that is off",get("/invite/"+PNG,host="otra.xero.lol")[0]==404)
     ok("another name",get("/map/",host="otra.xero.lol")[0]==404)
     # giving it back
     pc.stdin.write("\n"); pc.stdin.flush(); time.sleep(1.5)
