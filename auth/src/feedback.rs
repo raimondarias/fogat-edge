@@ -88,15 +88,15 @@ impl Comment {
     /// Made with Discord's own components instead of an embed.
     fn message(&self, files: &[Attached], now: u64) -> Value {
         let (title, color) = match self.kind {
-            Kind::Bug => ("🐞  Error", 0xE5484D),
-            Kind::Idea => ("💡  Sugerencia", 0xFFB020),
-            Kind::Other => ("💬  Comentario", 0x4A9FDC),
+            Kind::Bug => ("🐞  Bug", 0xE5484D),
+            Kind::Idea => ("💡  Idea", 0xFFB020),
+            Kind::Other => ("💬  Comment", 0x4A9FDC),
         };
         // Quoted line by line. An empty line would end the quote
         let clean: String = self.text.trim().chars().filter(|c| *c == '\n' || !c.is_control()).collect();
         let text: Vec<String> = clean.lines().map(|l| format!("> {}", plain(l.trim_end()))).collect();
         let about = format!(
-            "**Versión**  {}\n**Sistema**  {}\n**Idioma**  {}",
+            "**Version**  {}\n**System**  {}\n**Language**  {}",
             short(&self.version),
             short(&self.system),
             short(&self.language)
@@ -117,7 +117,7 @@ impl Comment {
         }
         parts.extend(files.iter().filter(|f| !f.image).map(|f| json!({ "type": 13, "file": place(f) })));
         parts.push(json!({ "type": 14, "divider": true, "spacing": 1 }));
-        parts.push(json!({ "type": 10, "content": format!("-# Enviado desde Fogat · <t:{now}:f>") }));
+        parts.push(json!({ "type": 10, "content": format!("-# Sent from Fogat · <t:{now}:f>") }));
         json!({
             "username": "Fogat",
             "avatar_url": ICON,
@@ -215,7 +215,7 @@ mod tests {
         for (name, bytes) in [("a.exe", png.clone()), ("a.png", b"MZ".to_vec()), ("a.log", vec![1, 0, 2]), ("a.html", b"<p>".to_vec()), ("png", png), ("a.txt", vec![])] {
             assert!(Attached::new(0, name, bytes).is_none(), "{name}");
         }
-        let v = comment("mira esta captura").message(&[image, log], 0);
+        let v = comment("look at this picture").message(&[image, log], 0);
         let parts = v["components"][0]["components"].as_array().unwrap().clone();
         assert_eq!(parts[3]["items"][0]["media"]["url"], "attachment://1-Captura_de_pantalla__here.png");
         assert_eq!(parts[4]["file"]["url"], "attachment://2-______latest.log");

@@ -4,14 +4,13 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-User=fogat
-Group=fogat
+# Of its own: it is the one everybody can talk to, and must not reach the accounts
+User=fogat-edge
+Group=fogat-edge
 ExecStart=/opt/fogat/bin/fogat-edge /etc/fogat/edge.json
 Restart=always
 RestartSec=2
-WorkingDirectory=/var/lib/fogat
-StateDirectory=fogat
-StateDirectoryMode=0700
+InaccessiblePaths=-/var/lib/fogat -/etc/fogat/issuer.key -/etc/fogat/database.key
 MemoryMax=1G
 CPUQuota=300%
 LimitNOFILE=65536

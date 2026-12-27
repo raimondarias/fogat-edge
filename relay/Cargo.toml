@@ -3,6 +3,7 @@ name = "fogat-relay"
 version = "0.1.0"
 edition = "2021"
 publish = false
+license = "GPL-3.0-only"
 
 [dependencies]
 fogat-protocol = { path = "../../Fogat/crates/fogat-protocol" }

@@ -56,6 +56,6 @@ map \$uri \$fogat_cache {
 }
 N
 ln -sf "$SITE" /etc/nginx/sites-enabled/
-if ! nginx -t -q; then rm -f "/etc/nginx/sites-enabled/$HOST.conf"; echo "nginx no acepta la configuracion; la he quitado."; exit 1; fi
+if ! nginx -t -q; then rm -f "/etc/nginx/sites-enabled/$HOST.conf"; echo "nginx does not accept it; it was taken out."; exit 1; fi
 systemctl reload nginx
 sleep 1; systemctl is-active fogat-relay

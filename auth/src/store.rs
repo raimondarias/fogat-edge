@@ -1,3 +1,4 @@
+use crate::secrets::DatabaseKey;
 use fogat_protocol::{names, ports};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
@@ -147,9 +148,62 @@ fn put_codes(t: &Transaction, account: i64, codes: &[Vec<u8>]) -> Done {
     Ok(())
 }
 
+fn beside(path: &str, end: &str) -> String {
+    format!("{path}{end}")
+}
+
+/// Encrypts a database from when it was not. The old one only goes once the
+/// new one is whole, and a try cut in half starts again.
+fn encrypt(path: &str, key: &DatabaseKey) -> anyhow::Result<()> {
+    use std::io::Read;
+    const PLAIN: &[u8] = b"SQLite format 3\0";
+    let mut start = [0; PLAIN.len()];
+    let plain = std::fs::File::open(path).is_ok_and(|mut f| f.read_exact(&mut start).is_ok()) && start == PLAIN;
+    if !plain {
+        return Ok(());
+    }
+    let new = beside(path, ".encrypted");
+    for end in ["", "-wal", "-shm", "-journal"] {
+        let _ = std::fs::remove_file(beside(&new, end));
+    }
+    let c = Connection::open(path)?;
+    // Everything into the file itself, so that nothing stays in the others
+    c.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get::<_, String>(0))?;
+    c.execute("ATTACH DATABASE ?1 AS encrypted KEY ?2", [&new, &key.pragma()])?;
+    c.query_row("SELECT sqlcipher_export('encrypted')", [], |_| Ok(()))?;
+    let tables = |schema: &str| -> rusqlite::Result<Vec<(String, i64)>> {
+        let mut q = c.prepare(&format!("SELECT name FROM {schema}.sqlite_master WHERE type = 'table' ORDER BY name"))?;
+        let names: Vec<String> = q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        names
+            .into_iter()
+            .map(|n| Ok((n.clone(), c.query_row(&format!("SELECT count(*) FROM {schema}.\"{n}\""), [], |r| r.get(0))?)))
+            .collect()
+    };
+    anyhow::ensure!(tables("main")? == tables("encrypted")?, "the encrypted database is not whole");
+    c.execute_batch("DETACH DATABASE encrypted")?;
+    c.close().map_err(|(_, e)| e)?;
+    std::fs::File::open(&new)?.sync_all()?;
+    std::fs::rename(&new, path)?;
+    Ok(())
+}
+
 impl Store {
-    pub fn open(path: &str) -> rusqlite::Result<Self> {
+    /// The whole file is encrypted with the key, by SQLCipher.
+    pub fn open(path: &str, key: &DatabaseKey) -> anyhow::Result<Self> {
+        encrypt(path, key)?;
         let c = Connection::open(path)?;
+        c.pragma_update(None, "key", key.pragma())?;
+        let read = c.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0));
+        anyhow::ensure!(read.is_ok(), "the database does not open with this key");
+        Ok(Self::prepare(c)?)
+    }
+
+    #[cfg(test)]
+    pub fn in_memory() -> Self {
+        Self::prepare(Connection::open_in_memory().unwrap()).unwrap()
+    }
+
+    fn prepare(c: Connection) -> rusqlite::Result<Self> {
         c.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA foreign_keys = ON;
@@ -321,6 +375,12 @@ impl Store {
 
     pub fn password_of(&self, username: &str) -> Done<Option<String>> {
         Ok(self.0.query_row("SELECT password FROM accounts WHERE username = ?1", [username], |r| r.get(0)).optional()?)
+    }
+
+    /// The same password, kept in a way that is harder to guess.
+    pub fn rehash(&self, username: &str, old: &str, new: &str) -> Done {
+        self.0.execute("UPDATE accounts SET password = ?3 WHERE username = ?1 AND password = ?2", [username, old, new])?;
+        Ok(())
     }
 
     fn id_of(t: &Connection, username: &str) -> Done<i64> {
@@ -500,7 +560,7 @@ mod tests {
 
     #[test]
     fn ports_follow_their_name() {
-        let mut s = Store::open(":memory:").unwrap();
+        let mut s = Store::in_memory();
         let of = |s: &Store, d: &str| s.ports(d).unwrap().into_iter().map(|p| p.port).collect::<Vec<_>>();
         s.claim("a", "uno", "mia", None, 0).unwrap();
         s.claim("b", "dos", "mia", None, 0).unwrap();
@@ -525,7 +585,7 @@ mod tests {
 
     #[test]
     fn full_and_abandoned_ports() {
-        let mut s = Store::open(":memory:").unwrap();
+        let mut s = Store::in_memory();
         s.claim("a", "uno", "mia", None, 0).unwrap();
         s.claim("b", "dos", "mia", None, UNUSED).unwrap();
         for p in ports::RANGE {
@@ -537,7 +597,7 @@ mod tests {
 
     #[test]
     fn three_names_each_and_freed_ones_wait_for_their_owner() {
-        let mut s = Store::open(":memory:").unwrap();
+        let mut s = Store::in_memory();
         for n in ["uno", "dos", "tres"] {
             s.claim("a", n, "mia", None, 0).unwrap();
         }
@@ -555,7 +615,7 @@ mod tests {
 
     #[test]
     fn an_account_keeps_the_names_across_devices() {
-        let mut s = Store::open(":memory:").unwrap();
+        let mut s = Store::in_memory();
         s.claim("old", "casa", "mia", None, 0).unwrap();
         s.register("old", "PC", "ana", "h1", &[vec![1], vec![2]], 0).unwrap();
         assert!(matches!(s.register("x", "PC", "ana", "h", &[], 0), Err(Problem::User)));
@@ -583,7 +643,7 @@ mod tests {
 
     #[test]
     fn a_code_works_once_and_puts_the_others_out() {
-        let mut s = Store::open(":memory:").unwrap();
+        let mut s = Store::in_memory();
         s.register("thief", "PC", "ana", "h1", &[vec![1], vec![2]], 0).unwrap();
         assert!(matches!(s.recover("me", "PC", "ana", &[9], "h2", 0), Err(Problem::NoAccount)));
         s.recover("me", "PC", "ana", &[1], "h2", 0).unwrap();
@@ -595,7 +655,7 @@ mod tests {
 
     #[test]
     fn a_discord_is_in_one_account_and_leaves_with_a_recovery() {
-        let mut s = Store::open(":memory:").unwrap();
+        let mut s = Store::in_memory();
         s.register("pc", "PC", "ana", "h1", &[vec![1]], 0).unwrap();
         s.register("other", "PC", "eva", "", &[], 0).unwrap();
         s.link_discord("pc", "11", "Ana").unwrap();
@@ -616,29 +676,59 @@ mod tests {
     }
 
     #[test]
-    fn a_database_from_before_discord_keeps_its_accounts() {
-        let path = std::env::temp_dir().join(format!("fogat-auth-{}.db", std::process::id()));
-        let c = Connection::open(&path).unwrap();
+    fn a_plain_database_from_before_is_encrypted_with_all_it_had() {
+        let dir = std::env::temp_dir().join(format!("fogat-auth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("names.db");
+        let path = file.to_str().unwrap();
+        let key = DatabaseKey::from_text(&DatabaseKey::generate().unwrap()).unwrap();
+        let c = Connection::open(path).unwrap();
         c.execute_batch(
-            "CREATE TABLE accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE, password TEXT NOT NULL) STRICT;
-             INSERT INTO accounts (username, password) VALUES ('ana', 'h1');",
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE, password TEXT NOT NULL) STRICT;
+             INSERT INTO accounts (username, password) VALUES ('ana-the-first', 'h1'), ('gone', 'h2');
+             DELETE FROM accounts WHERE username = 'gone';",
         )
         .unwrap();
         drop(c);
+        // One that was cut in half
+        std::fs::write(dir.join("names.db.encrypted"), "half").unwrap();
         for _ in 0..2 {
-            let mut s = Store::open(path.to_str().unwrap()).unwrap();
-            assert_eq!(s.password_of("ana").unwrap().as_deref(), Some("h1"));
-            s.login("pc", "PC", "ana", 0).unwrap();
+            let mut s = Store::open(path, &key).unwrap();
+            assert_eq!(s.password_of("ana-the-first").unwrap().as_deref(), Some("h1"));
+            s.login("pc", "PC", "ana-the-first", 0).unwrap();
             s.link_discord("pc", "11", "Ana").unwrap();
         }
-        for end in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{end}", path.display()));
+        let mut s = Store::open(path, &key).unwrap();
+        s.register("new", "PC", "eva", "h", &[], 0).unwrap();
+        // The number of a deleted account is never used again: names are kept by it
+        assert_eq!(account_of(&s.0, "new").unwrap(), Some(3));
+        for f in std::fs::read_dir(&dir).unwrap() {
+            let bytes = std::fs::read(f.unwrap().path()).unwrap();
+            assert!(!bytes.starts_with(b"SQLite format 3"));
+            assert!(!bytes.windows(13).any(|w| w == b"ana-the-first"));
         }
+        drop(s);
+        let other = DatabaseKey::from_text(&DatabaseKey::generate().unwrap()).unwrap();
+        assert!(Store::open(path, &other).is_err());
+        assert!(Store::open(path, &key).is_ok(), "a wrong key breaks nothing");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_rehash_never_undoes_a_new_password() {
+        let mut s = Store::in_memory();
+        s.register("pc", "PC", "ana", "old", &[], 0).unwrap();
+        s.rehash("ana", "old", "stronger").unwrap();
+        s.set_password("pc", "changed").unwrap();
+        s.rehash("ana", "old", "stronger").unwrap();
+        assert_eq!(s.password_of("ana").unwrap().as_deref(), Some("changed"));
     }
 
     #[test]
     fn only_the_accounts_own_devices_let_a_new_one_in() {
-        let mut s = Store::open(":memory:").unwrap();
+        let mut s = Store::in_memory();
         s.register("pc", "PC", "ana", "h1", &[], 0).unwrap();
         s.register("other", "PC", "eva", "h1", &[], 0).unwrap();
         s.ask("new", "Mac", "ana", "h2", "id1", "42", 0).unwrap();

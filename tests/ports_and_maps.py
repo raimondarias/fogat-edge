@@ -10,7 +10,8 @@ open("ext","w").write("subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\n
 sh("openssl","x509","-req","-in","l.csr","-CA","ca.pem","-CAkey","ca.key","-CAcreateserial","-sha256","-days","2","-extfile","ext","-out","tls.pem")
 sh("openssl","x509","-in","ca.pem","-outform","der","-out","ca.der")
 issuer = subprocess.run([f"{BIN}/fogat-auth","new-key","issuer.key"],capture_output=True,text=True,check=True).stdout.strip()
-json.dump({"listen":"127.0.0.1:37480","database":"n.db","issuer_key":"issuer.key","regions":[{"id":"mia","city":"M","host":"localhost","port":37443}]},open("auth.json","w"))
+sh(f"{BIN}/fogat-auth","new-database-key","db.key")
+json.dump({"listen":"127.0.0.1:37480","database":"n.db","database_key":"db.key","issuer_key":"issuer.key","regions":[{"id":"mia","city":"M","host":"localhost","port":37443}]},open("auth.json","w"))
 pages=[p for w in (BLUE,DYN) for p in pathlib.Path(w).rglob("*") if p.suffix in(".html",".js",".css")]
 open("pages","w").write("\n".join(hashlib.sha256(p.read_bytes()).hexdigest() for p in pages))
 json.dump({"ip":"127.0.0.1","java":35565,"bedrock":39132,"agents":37443,"certificate":"tls.pem","private_key":"tls.key","issuer":issuer,"maps":"127.0.0.1:37481","pages":"pages"},open("edge.json","w"))
@@ -53,13 +54,13 @@ procs=[subprocess.Popen([f"{BIN}/fogat-auth","auth.json"],stdout=open("auth.log"
 bad=0
 def ok(what,yes,more=""):
     global bad; bad+=not yes; print("ok  " if yes else "FAIL",what,more if not yes else "")
-def get(path,method="GET",host="prueba.xero.lol",**h):
+def get(path,method="GET",host="sample.xero.lol",**h):
     c=http.client.HTTPConnection("127.0.0.1",37481,timeout=20)
     c.request(method,path,headers={"Host":host,"X-Real-IP":"203.0.113.9",**{k.replace("_","-"):v for k,v in h.items()}})
     r=c.getresponse(); return r.status,{k.lower():v for k,v in r.getheaders()},r.read()
 try:
     time.sleep(1)
-    pc=subprocess.Popen([PC,"http://127.0.0.1:37480","ca.der","prueba","1","1"],env={**os.environ,"MAP":str(web.server_port),"OWN":str(LOCAL)},stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True); procs.append(pc)
+    pc=subprocess.Popen([PC,"http://127.0.0.1:37480","ca.der","sample","1","1"],env={**os.environ,"MAP":str(web.server_port),"OWN":str(LOCAL)},stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True); procs.append(pc)
     port=None
     for line in pc.stdout:
         if line.startswith("port"): port=int(line.split()[1])

@@ -40,6 +40,8 @@ struct Region {
 struct Config {
     listen: std::net::SocketAddr,
     database: String,
+    /// A file with its key. Without it the accounts cannot be read by anyone.
+    database_key: String,
     issuer_key: String,
     regions: Vec<Region>,
     #[serde(default)]
@@ -120,6 +122,20 @@ impl App {
 
     fn allow(&self, what: &str, who: &str, most: u32, seconds: u64) -> bool {
         lock(&self.meter).allow(what, who, most, seconds, keys::now())
+    }
+
+    /// Takes the same time when the account does not exist. One made with
+    /// Discord may have no password.
+    fn knows(&self, user: &str, password: &str) -> Result<bool, Response> {
+        let known = lock(&self.store).password_of(user).map_err(why)?.filter(|h| !h.is_empty());
+        let good = secrets::matches(password, known.as_deref().unwrap_or(&self.decoy));
+        let Some(known) = known.filter(|_| good) else { return Ok(false) };
+        if secrets::is_weaker(&known) {
+            // Before taking the database: it is slow on purpose
+            let stronger = hash(password)?;
+            lock(&self.store).rehash(user, &known, &stronger).map_err(why)?;
+        }
+        Ok(true)
     }
 }
 
@@ -262,8 +278,7 @@ fn prove(app: &App, who: &str, own: &Own, now: u64) -> Result<(), Response> {
         return Ok(());
     }
     let me = lock(&app.store).account(who, now).map_err(why)?.ok_or_else(|| why(Problem::NoAccount))?;
-    let known = lock(&app.store).password_of(&me.username).map_err(why)?.unwrap_or_default();
-    if secrets::matches(&own.password, &known) { Ok(()) } else { Err(no(StatusCode::FORBIDDEN, "current")) }
+    if app.knows(&me.username, &own.password)? { Ok(()) } else { Err(no(StatusCode::FORBIDDEN, "current")) }
 }
 
 fn act(app: &App, who: &str, ip: &str, method: &Method, path: &str, body: &[u8]) -> Outcome {
@@ -320,27 +335,27 @@ fn act(app: &App, who: &str, ip: &str, method: &Method, path: &str, body: &[u8])
                         return Err(slow());
                     }
                     let (shown, kept) = codes()?;
-                    store().register(who, &label, &user, &hash(&c.password)?, &kept, now).map_err(why)?;
+                    let hash = hash(&c.password)?;
+                    store().register(who, &label, &user, &hash, &kept, now).map_err(why)?;
                     extra.insert("codes".into(), shown);
                 }
                 "login" => {
-                    // An account made with Discord may have no password
-                    let known = store().password_of(&user).map_err(why)?.filter(|h| !h.is_empty());
-                    let good = secrets::matches(&c.password, known.as_deref().unwrap_or(&app.decoy));
-                    if !good || known.is_none() {
+                    if !app.knows(&user, &c.password)? {
                         return Err(no(StatusCode::FORBIDDEN, "credentials"));
                     }
                     store().login(who, &label, &user, now).map_err(why)?;
                 }
                 "recover" => {
                     let code = secrets::code_digest(&c.code);
-                    store().recover(who, &label, &user, &code, &hash(&c.password)?, now).map_err(why)?;
+                    let hash = hash(&c.password)?;
+                    store().recover(who, &label, &user, &code, &hash, now).map_err(why)?;
                 }
                 _ => {
                     let random = secrets::random(18).ok_or_else(broken)?;
                     let number = format!("{:02}", 10 + u32::from(random[0]) * 90 / 256);
                     let id: String = random[1..].iter().map(|b| format!("{b:02x}")).collect();
-                    store().ask(who, &label, &user, &hash(&c.password)?, &id, &number, now).map_err(why)?;
+                    let hash = hash(&c.password)?;
+                    store().ask(who, &label, &user, &hash, &id, &number, now).map_err(why)?;
                     extra.insert("number".into(), json!(number));
                     extra.insert("seconds".into(), json!(store::APPROVAL));
                 }
@@ -358,7 +373,8 @@ fn act(app: &App, who: &str, ip: &str, method: &Method, path: &str, body: &[u8])
             }
             prove(app, who, &own, now)?;
             if path.ends_with("password") {
-                store().set_password(who, &hash(&own.new_password)?).map_err(why)?;
+                let hash = hash(&own.new_password)?;
+                store().set_password(who, &hash).map_err(why)?;
             } else if path.ends_with("codes") {
                 let (shown, kept) = codes()?;
                 store().set_codes(who, &kept).map_err(why)?;
@@ -430,13 +446,17 @@ fn act(app: &App, who: &str, ip: &str, method: &Method, path: &str, body: &[u8])
     Ok(extra)
 }
 
+/// nginx puts the real address here; this service only listens on the machine itself
+fn address(headers: &HeaderMap) -> String {
+    secrets::neighbour(headers.get("x-real-ip").and_then(|v| v.to_str().ok()).unwrap_or(""))
+}
+
 async fn handle(State(app): State<Arc<App>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
     let who = match device(&method, &uri, &headers, &body) {
         Ok(d) => d,
         Err(r) => return r,
     };
-    // nginx puts the real address here; this service only listens on the machine itself
-    let ip = headers.get("x-real-ip").and_then(|v| v.to_str().ok()).unwrap_or("unknown").to_string();
+    let ip = address(&headers);
     if !app.allow("all", &ip, 600, QUARTER) {
         return slow();
     }
@@ -488,9 +508,9 @@ struct Returned {
 /// ticket to the PC that asked.
 async fn returned(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<Returned>) -> Response {
     let page = |status, text: &'static str| (status, [("cache-control", "no-store")], text).into_response();
-    let ip = headers.get("x-real-ip").and_then(|v| v.to_str().ok()).unwrap_or("unknown");
+    let ip = address(&headers);
     let Some(discord) = &app.discord else { return page(StatusCode::NOT_FOUND, "Fogat") };
-    if !app.allow("returned", ip, 60, QUARTER) {
+    if !app.allow("returned", &ip, 60, QUARTER) {
         return page(StatusCode::TOO_MANY_REQUESTS, "Too many tries. Wait a few minutes.");
     }
     let Some(back) = lock(&app.desk).back(&q.state, keys::now()) else {
@@ -528,8 +548,8 @@ async fn comment(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -
 }
 
 fn may_comment(app: &App, headers: &HeaderMap) -> bool {
-    let ip = headers.get("x-real-ip").and_then(|v| v.to_str().ok()).unwrap_or("unknown");
-    app.allow("comment", ip, 3, QUARTER) && app.allow("comments", ip, 10, DAY) && app.allow("comments", "everyone", 300, DAY)
+    let ip = address(headers);
+    app.allow("comment", &ip, 3, QUARTER) && app.allow("comments", &ip, 10, DAY) && app.allow("comments", "everyone", 300, DAY)
 }
 
 /// The same with files: `comment` first, and then up to four `file`.
@@ -581,21 +601,30 @@ fn router(app: Arc<App>) -> Router {
         .with_state(app)
 }
 
+/// A new file that only its owner can read.
+fn keep(path: &str, text: &str) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+    f.write_all(text.as_bytes())?;
+    Ok(f.sync_all()?)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let [cmd, path] = &args[..] {
+        if cmd == "new-database-key" {
+            return keep(path, &secrets::DatabaseKey::generate().context("cannot make a key")?);
+        }
         if cmd == "new-key" {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
             let text = keys::Key::generate().context("cannot make a key")?;
-            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
-            f.write_all(text.as_bytes())?;
+            keep(path, &text)?;
             println!("{}", keys::Key::from_text(&text).context("bad key")?.public());
             return Ok(());
         }
     }
-    let path = args.first().context("usage: fogat-auth <config.json> | new-key <file>")?;
+    let path = args.first().context("usage: fogat-auth <config.json> | new-key <file> | new-database-key <file>")?;
     let config: Config = serde_json::from_slice(&std::fs::read(path)?)?;
     let issuer = keys::Key::from_text(&std::fs::read_to_string(&config.issuer_key)?).context("bad issuer key")?;
     println!("issuer {}", issuer.public());
@@ -604,7 +633,9 @@ async fn main() -> Result<()> {
     let site = site.unwrap_or_else(|| "https://discord.com".into());
     let discord = config.discord.map(|s| Discord::new(s, &site)).transpose().context("Discord")?;
     println!("discord {}", if discord.is_some() { "on" } else { "off" });
-    let mut app = App::new(Store::open(&config.database)?, issuer, config.regions, discord).context("cannot hash")?;
+    let key = std::fs::read_to_string(&config.database_key).context("the key of the database")?;
+    let key = secrets::DatabaseKey::from_text(&key).context("bad key of the database")?;
+    let mut app = App::new(Store::open(&config.database, &key)?, issuer, config.regions, discord).context("cannot hash")?;
     if let Some(path) = &config.feedback {
         app.feedback = Some(feedback::Channel::new(&std::fs::read_to_string(path)?).context("bad feedback address")?);
     }
@@ -660,7 +691,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("http://{}/hook", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, site).await });
-        let mut app = App::new(Store::open(":memory:").unwrap(), key(), vec![], None).unwrap();
+        let mut app = App::new(Store::in_memory(), key(), vec![], None).unwrap();
         let send = |app: Arc<App>, body: serde_json::Value| async move {
             let r = Request::post("/v1/feedback").body(Body::from(body.to_string())).unwrap();
             router(app).oneshot(r).await.unwrap().status().as_u16()
@@ -689,13 +720,13 @@ mod tests {
             }
         };
         let text = |n: usize| vec![b'a'; n];
-        assert_eq!(files("a", app.clone(), vec![("a.log", text(5)), ("b.txt", text(4 << 20))]).await, 200);
-        assert_eq!(files("a", app.clone(), vec![("a.exe", text(5))]).await, 400);
-        assert_eq!(files("a", app.clone(), vec![("a.log", text(5)); 5]).await, 400);
-        assert_eq!(files("a", app.clone(), vec![]).await, 429);
-        assert_eq!(files("b", app.clone(), vec![("a.log", text(5 << 20)), ("b.log", text(4 << 20))]).await, 400, "too much");
+        assert_eq!(files("203.0.113.1", app.clone(), vec![("a.log", text(5)), ("b.txt", text(4 << 20))]).await, 200);
+        assert_eq!(files("203.0.113.1", app.clone(), vec![("a.exe", text(5))]).await, 400);
+        assert_eq!(files("203.0.113.1", app.clone(), vec![("a.log", text(5)); 5]).await, 400);
+        assert_eq!(files("203.0.113.1", app.clone(), vec![]).await, 429);
+        assert_eq!(files("203.0.113.2", app.clone(), vec![("a.log", text(5 << 20)), ("b.log", text(4 << 20))]).await, 400, "too much");
         assert_eq!(lock(&got).len(), 4);
-        let off = Arc::new(App::new(Store::open(":memory:").unwrap(), key(), vec![], None).unwrap());
+        let off = Arc::new(App::new(Store::in_memory(), key(), vec![], None).unwrap());
         assert_eq!(send(off, good).await, 404);
     }
 
@@ -704,7 +735,7 @@ mod tests {
         let issuer = key();
         let public = issuer.public();
         let mia = Region { id: "mia".into(), city: "Miami".into(), host: "mia.xero.lol".into(), port: 7443 };
-        let app = Arc::new(App::new(Store::open(":memory:").unwrap(), issuer, vec![mia], None).unwrap());
+        let app = Arc::new(App::new(Store::in_memory(), issuer, vec![mia], None).unwrap());
         let (a, b, t) = (key(), key(), keys::now());
         let claim = |n: &str| format!(r#"{{"name":"{n}","region":"mia"}}"#);
         let (s, v) = call(&app, &a, "POST", "/v1/names", &claim("Amigos"), t).await;
@@ -727,7 +758,7 @@ mod tests {
 
     #[tokio::test]
     async fn accounts_open_with_the_right_words_only() {
-        let app = Arc::new(App::new(Store::open(":memory:").unwrap(), key(), vec![], None).unwrap());
+        let app = Arc::new(App::new(Store::in_memory(), key(), vec![], None).unwrap());
         let (a, b, t) = (key(), key(), keys::now());
         let send = |k, path, body: serde_json::Value| {
             let (app, body) = (app.clone(), body.to_string());
@@ -794,7 +825,7 @@ mod tests {
         };
         let discord = Discord::new(settings, &fake_discord().await).unwrap();
         std::fs::remove_file(&file).unwrap();
-        let app = Arc::new(App::new(Store::open(":memory:").unwrap(), key(), vec![], Some(discord)).unwrap());
+        let app = Arc::new(App::new(Store::in_memory(), key(), vec![], Some(discord)).unwrap());
         let (a, b, t) = (key(), key(), keys::now());
         let send = |k, what: &str, body: serde_json::Value| {
             let (app, path, body) = (app.clone(), format!("/v1/account/{what}"), body.to_string());

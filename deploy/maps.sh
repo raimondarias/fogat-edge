@@ -3,7 +3,8 @@
 # servers may have. Run as root after install.sh. It can be run again.
 set -euo pipefail
 ZONE=xero.lol; HERE=$(cd "$(dirname "$0")" && pwd); LIST=/var/lib/fogat-maps/pages
-install -d -m 755 -o fogat -g fogat /var/lib/fogat-maps
+install -d -m 755 /var/lib/fogat-maps
+chown -R fogat-maps:fogat-maps /var/lib/fogat-maps
 install -m 755 "$HERE/map-pages.py" /opt/fogat/bin/map-pages
 cat > /etc/systemd/system/fogat-maps.service <<U
 [Unit]
@@ -11,7 +12,8 @@ Description=Fogat: pages that maps under xero.lol may have
 After=network-online.target
 [Service]
 Type=oneshot
-User=fogat
+User=fogat-maps
+Group=fogat-maps
 ReadWritePaths=/var/lib/fogat-maps
 # What it downloads must never get near these
 InaccessiblePaths=/var/lib/fogat /etc/fogat

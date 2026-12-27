@@ -6,7 +6,7 @@ set -euo pipefail
 ZONE=xero.lol; IP=${1:?public IPv4}; REGION=${2:?region id, such as mia}
 INI=/etc/fogat/cloudflare.ini
 if [ ! -s "$INI" ]; then
-  read -rsp "Token de Cloudflare para $ZONE (no se vera al pegarlo): " TOKEN; echo
+  read -rsp "Cloudflare token for $ZONE (not shown): " TOKEN; echo
   (umask 077; printf 'dns_cloudflare_api_token = %s\n' "$TOKEN" > "$INI")
 else
   TOKEN=$(sed 's/.*= //' "$INI")
@@ -16,21 +16,21 @@ api() { # the token goes through stdin, never in the process list
     -H @<(printf 'Authorization: Bearer %s\n' "$TOKEN") ${3:+--data "$3"}
 }
 ID=$(api GET "/zones?name=$ZONE" | python3 -c 'import json,sys; r=json.load(sys.stdin); print(r["result"][0]["id"] if r.get("success") and r["result"] else "")')
-if [ -z "$ID" ]; then rm -f "$INI"; echo "El token no sirve para $ZONE. Revisa sus permisos (Zone / DNS / Edit) y repite."; exit 1; fi
+if [ -z "$ID" ]; then rm -f "$INI"; echo "The token does not work for $ZONE. Check its permissions (Zone / DNS / Edit) and try again."; exit 1; fi
 for NAME in "auth" "$REGION" "*"; do
   FOUND=$(api GET "/zones/$ID/dns_records?name=$NAME.$ZONE" | python3 -c 'import json,sys; print(" ".join(r["type"]+":"+r["content"] for r in json.load(sys.stdin)["result"]))')
   if [ -z "$FOUND" ]; then
     api POST "/zones/$ID/dns_records" "{\"type\":\"A\",\"name\":\"$NAME.$ZONE\",\"content\":\"$IP\",\"ttl\":300,\"proxied\":false}" |
       python3 -c 'import json,sys; r=json.load(sys.stdin); sys.exit(0 if r["success"] else str(r["errors"]))'
-    echo "Creado $NAME.$ZONE"
-  elif [ "$FOUND" = "A:$IP" ]; then echo "$NAME.$ZONE ya estaba"
-  else echo "$NAME.$ZONE ya existe con otro destino ($FOUND). No lo toco; revisalo."; exit 1; fi
+    echo "Created $NAME.$ZONE"
+  elif [ "$FOUND" = "A:$IP" ]; then echo "$NAME.$ZONE was already there"
+  else echo "$NAME.$ZONE already points somewhere else ($FOUND). Left as it is; have a look at it."; exit 1; fi
 done
 dpkg -s python3-certbot-dns-cloudflare >/dev/null 2>&1 || apt-get install -y -qq python3-certbot-dns-cloudflare >/dev/null
 cat > /opt/fogat/bin/new-certificate <<'H'
 #!/bin/bash
 set -e
-install -m 640 -g fogat "$RENEWED_LINEAGE/privkey.pem" /etc/fogat/tls.key
+install -m 640 -g fogat-edge "$RENEWED_LINEAGE/privkey.pem" /etc/fogat/tls.key
 install -m 644 "$RENEWED_LINEAGE/fullchain.pem" /etc/fogat/tls.pem
 nginx -t -q && systemctl reload nginx || true
 H
@@ -65,8 +65,8 @@ server {
 }
 N
 ln -sf "$SITE" /etc/nginx/sites-enabled/
-if ! nginx -t -q; then rm -f "/etc/nginx/sites-enabled/auth.$ZONE.conf"; echo "nginx no acepta la configuracion; la he quitado."; exit 1; fi
+if ! nginx -t -q; then rm -f "/etc/nginx/sites-enabled/auth.$ZONE.conf"; echo "nginx does not accept it; it was taken out."; exit 1; fi
 systemctl reload nginx
 sed -i "s/\"host\": *\"[^\"]*\"/\"host\": \"$REGION.$ZONE\"/" /etc/fogat/auth.json
 systemctl restart fogat-auth fogat-edge
-sleep 2; curl -sS -m 10 --resolve "auth.$ZONE:443:$IP" "https://auth.$ZONE/" && echo " - listo"
+sleep 2; curl -sS -m 10 --resolve "auth.$ZONE:443:$IP" "https://auth.$ZONE/" && echo " - ready"

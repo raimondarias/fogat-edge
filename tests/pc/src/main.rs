@@ -28,7 +28,7 @@ async fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let root = (a[1] != "-").then(|| std::fs::read(&a[1]).unwrap());
     let t = XeroTunnel::new(&a[0], Arc::new(Memory::default()), root);
-    for bad in ["ab", "admin", "con espacio"] {
+    for bad in ["ab", "admin", "a space"] {
         println!("{bad:?}: {}", t.claim(bad, "mia", None).await.unwrap_err());
     }
     let name = match t.claim(&a[2], "mia", None).await {

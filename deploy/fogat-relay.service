@@ -4,11 +4,12 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-User=fogat
-Group=fogat
+User=fogat-relay
+Group=fogat-relay
 ExecStart=/opt/fogat/bin/fogat-relay /etc/fogat/relay.json
 Restart=always
 RestartSec=2
+InaccessiblePaths=-/var/lib/fogat -/etc/fogat/issuer.key -/etc/fogat/database.key -/etc/fogat/tls.key
 MemoryMax=384M
 CPUQuota=100%
 LimitNOFILE=65536
