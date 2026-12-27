@@ -1,5 +1,6 @@
 //! Plays the part of a PC with Fogat, with a key that lasts as long as the program.
 //! pc <auth url> <root.der> <name> <java port> <bedrock port> [blocked ip]
+//! INVITE=<json> is what it answers to whoever opens its address.
 //! MAP=<port> shares a map and OWN=<port> opens a port of its own for that one,
 //! which is given back when a line arrives on the input.
 use fogat_tunnel::xero::{Forward, Target, XeroTunnel};
@@ -28,6 +29,9 @@ async fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let root = (a[1] != "-").then(|| std::fs::read(&a[1]).unwrap());
     let t = XeroTunnel::new(&a[0], Arc::new(Memory::default()), root);
+    if let Ok(text) = std::env::var("INVITE") {
+        t.invite_with(move |_| serde_json::from_str(&text).ok());
+    }
     for bad in ["ab", "admin", "a space"] {
         println!("{bad:?}: {}", t.claim(bad, "mia", None).await.unwrap_err());
     }

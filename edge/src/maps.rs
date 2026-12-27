@@ -1,4 +1,5 @@
 //! https://name.xero.lol/map: the web map of a server, only to be looked at.
+//! And https://name.xero.lol, that takes a friend to the invitation page.
 //!
 //! Anybody can change their own Fogat, and a page that could say anything here
 //! would soon ask for passwords in the name of xero.lol. So the pages, scripts
@@ -9,7 +10,9 @@ use crate::limits::lock;
 use crate::Shared;
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use fogat_protocol::messages::{self, MapReply, Open};
+use fogat_protocol::invite::{Invitation, PAGE};
+use fogat_protocol::messages::{self, MapReply, Open, Reply};
+use fogat_protocol::names;
 use ring::digest::{digest, SHA256};
 use std::collections::HashSet;
 use std::net::IpAddr;
@@ -177,7 +180,35 @@ pub async fn accept(shared: Arc<Shared>, listener: TcpListener) {
     }
 }
 
+/// What the PC says about how to join, only if it has the form it should. The
+/// page is another one, ours: this is just data, and only that page reads it.
+async fn invitation(shared: &Shared, host: &str) -> Option<String> {
+    let (name, agent) = shared.find(host)?;
+    let _place = agent.enter()?;
+    let got = tokio::time::timeout(Duration::from_secs(10), async {
+        let (_to, mut back) = agent.open(&Open::Invite { name }).await?;
+        anyhow::Ok(messages::read::<Reply>(&mut back).await?)
+    });
+    let reply = got.await.ok()?.ok().filter(|r| r.status == 200)?;
+    let invitation = serde_json::from_str::<Invitation>(&reply.body).ok()?.tidy()?;
+    serde_json::to_string(&invitation).ok()
+}
+
 async fn answer(shared: &Shared, s: &mut TcpStream, asked: Asked) -> Result<()> {
+    match asked.target.split(['?', '#']).next() {
+        Some("/") => {
+            let Some(name) = names::from_host(&asked.host) else { return say(s, 404, "", OFF).await };
+            return say(s, 302, &format!("Location: https://{PAGE}.{}/#{name}\r\n", names::DOMAIN), "").await;
+        }
+        Some("/invite.json") => {
+            let page = format!("Access-Control-Allow-Origin: https://{PAGE}.{}\r\nVary: Origin\r\n", names::DOMAIN);
+            return match invitation(shared, &asked.host).await {
+                Some(body) => say(s, 200, &page, if asked.head { "" } else { &body }).await,
+                None => say(s, 404, &page, "").await,
+            };
+        }
+        _ => {}
+    }
     let found = shared.find(&asked.host).filter(|(name, agent)| lock(&agent.maps).contains(name));
     let Some((name, agent)) = found else { return say(s, 404, "", OFF).await };
     if asked.target.split('?').next() == Some("/map") {
