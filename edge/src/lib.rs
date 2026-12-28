@@ -258,6 +258,30 @@ async fn accept_java(shared: Arc<Shared>, listener: TcpListener) {
 ///
 /// Both ways from the start: the game often sends its second packet on its own,
 /// and the server says nothing until it has it.
+/// A connection that stays quiet this long is closed, so idle players cannot
+/// hold the shared places forever.
+const IDLE: Duration = Duration::from_secs(300);
+
+async fn pump<R, W>(mut from: R, mut to: W, idle: Duration) -> bool
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        let n = match tokio::time::timeout(idle, from.read(&mut buffer)).await {
+            Ok(Ok(0)) | Err(_) | Ok(Err(_)) => return false,
+            Ok(Ok(n)) => n,
+        };
+        if tokio::time::timeout(idle, to.write_all(&buffer[..n]))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+    }
+}
+
 async fn carry<P, T, B>(player: &mut P, to: &mut T, back: &mut B) -> bool
 where
     P: AsyncRead + AsyncWrite + Unpin,
@@ -267,10 +291,10 @@ where
     let (mut r, mut w) = tokio::io::split(player);
     let answers = async {
         let mut first = [0; 4096];
-        match back.read(&mut first).await {
-            Ok(n) if n > 0 => {
+        match tokio::time::timeout(IDLE, back.read(&mut first)).await {
+            Ok(Ok(n)) if n > 0 => {
                 if w.write_all(&first[..n]).await.is_ok() {
-                    let _ = tokio::io::copy(back, &mut w).await;
+                    let _ = pump(back, &mut w, IDLE).await;
                 }
                 true
             }
@@ -278,7 +302,7 @@ where
         }
     };
     tokio::select! {
-        _ = tokio::io::copy(&mut r, to) => true,
+        _ = pump(&mut r, to, IDLE) => true,
         answered = answers => answered,
     }
 }

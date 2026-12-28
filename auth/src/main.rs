@@ -97,6 +97,7 @@ fn why(p: Problem) -> Response {
         Problem::Devices => no(StatusCode::CONFLICT, "devices"),
         Problem::Discord => no(StatusCode::CONFLICT, "discord-taken"),
         Problem::OnlyDiscord => no(StatusCode::CONFLICT, "discord-only"),
+        Problem::Busy => no(StatusCode::TOO_MANY_REQUESTS, "slow"),
         Problem::Database(e) => {
             println!("database: {e}");
             no(StatusCode::INTERNAL_SERVER_ERROR, "server")
@@ -252,8 +253,16 @@ fn codes() -> Result<(serde_json::Value, Vec<Vec<u8>>), Response> {
     Ok((json!(all), digests))
 }
 
+fn hidden_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
+        )
+}
+
 fn label(text: &str) -> String {
-    let t: String = text.chars().filter(|c| !c.is_control()).take(40).collect();
+    let t: String = text.chars().filter(|c| !hidden_char(*c)).take(40).collect();
     if t.trim().is_empty() { "PC".into() } else { t.trim().into() }
 }
 
@@ -316,6 +325,9 @@ fn act(app: &App, who: &str, ip: &str, method: &Method, path: &str, body: &[u8])
         ("POST", "/v1/account/register" | "/v1/account/login" | "/v1/account/recover" | "/v1/account/ask") => {
             let c: Credentials = parse(body)?;
             let (user, label) = (names::tidy(&c.username), label(&c.label));
+            // Before it becomes a key of the rate limiter: nobody gets to
+            // make those grow with a long name.
+            usable(&user)?;
             // By address and user together, so nobody can lock another person out;
             // the wide limit by user stops guesses that come from many places.
             if !app.allow("tries", ip, 40, QUARTER)

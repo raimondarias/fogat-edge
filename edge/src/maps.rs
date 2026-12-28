@@ -161,6 +161,16 @@ async fn say(s: &mut TcpStream, status: u16, extra: &str, text: &str) -> Result<
     Ok(s.shutdown().await?)
 }
 
+/// A HEAD answer says how long the body would be, without sending it.
+async fn say_head(s: &mut TcpStream, status: u16, extra: &str, length: usize) -> Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status} -\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {length}\r\nCache-Control: no-store\r\n\
+         X-Content-Type-Options: nosniff\r\nConnection: close\r\n{extra}\r\n"
+    );
+    s.write_all(head.as_bytes()).await?;
+    Ok(s.shutdown().await?)
+}
+
 pub async fn accept(shared: Arc<Shared>, listener: TcpListener) {
     loop {
         let Ok((mut stream, _)) = listener.accept().await else {
@@ -239,7 +249,8 @@ async fn answer(shared: &Shared, s: &mut TcpStream, asked: Asked) -> Result<()> 
         Some("/invite.json") => {
             let page = format!("Access-Control-Allow-Origin: https://{PAGE}.{}\r\nVary: Origin\r\n", names::DOMAIN);
             return match invitation(shared, &asked.host).await {
-                Some(body) => say(s, 200, &page, if asked.head { "" } else { &body }).await,
+                Some(body) if asked.head => say_head(s, 200, &page, body.len()).await,
+                Some(body) => say(s, 200, &page, &body).await,
                 None => say(s, 404, &page, "").await,
             };
         }

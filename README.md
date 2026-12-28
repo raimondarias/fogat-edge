@@ -24,6 +24,7 @@ install plugins and mods you trust, since they run on your computer.
 player ──► name.xero.lol (edge) ◄── one connection out ── Fogat ──► your Minecraft server
 phone  ──► app.xero.lol  (relay) ◄── one connection out ── Fogat
                          auth: who owns each name
+        catalog.xero.lol (catalog) ◄── Fogat ──► CurseForge, with our key kept here
 ```
 
 ## What we can see and what we keep
@@ -34,6 +35,7 @@ phone  ──► app.xero.lol  (relay) ◄── one connection out ── Fogat
 | **Playing, Java** | Encrypted between the player and your server in online mode. The first packets, with the player's name and the address they typed, are not, as on any Java server. **With online mode off, Minecraft encrypts nothing**, so whoever carries it could read it: us, or any network on the way. | Nothing |
 | **Web map, extra ports** | The map travels over HTTPS up to our machine and through Fogat's encrypted connection from there: we could see it, and so can anybody with its link. Extra ports are passed as they come. | Nothing |
 | **Invitations** you create | Opening `name.xero.lol` in a browser asks your computer for the server's name, version and mods, over HTTPS and Fogat's encrypted connection: we could see it, and so can anybody with the address. The mods are downloaded from Modrinth, not from us. | Nothing |
+| **CurseForge** mods, plugins and modpacks | Searches, versions and downloads go through `catalog.xero.lol`. We ask CurseForge with our server-side API key and stream the file to you; the key stays on our machine and is never sent to your computer. | Nothing. Searches, answers and files are not cached, in memory or on disk |
 | **The phone** | Encrypted between the phone and your computer with the Noise protocol. The relay sees identifiers, sizes and times. | Nothing |
 | **Names** | | The name, its region and ports, the public key of your computer and the day it was last used |
 | **Account** (optional) | | Your username, the password as an Argon2id hash, digests of the recovery codes, and the label and public key of each computer. With Discord, your Discord id and name |
@@ -87,6 +89,7 @@ Found a hole? Please tell us in private, through
 | `edge` | Takes players to the right computer: Java, Bedrock, ports, maps and the data and pictures of invitations |
 | `auth` | Names, ports and the optional account |
 | `relay` | Joins each computer with its phones |
+| `catalog` | CurseForge searches, versions and downloads for Fogat, with the API key kept on our machine |
 | `deploy` | How it is installed on the server |
 | `tests` | The whole of it on one machine |
 
@@ -106,6 +109,15 @@ cargo build --release
 ```
 
 You need [Rust](https://rustup.rs), a C compiler and Perl, which SQLCipher asks for.
+
+To serve CurseForge for Fogat, build the catalog and run `deploy/catalog.sh` on
+the server after `install.sh` and `domain.sh`. It asks for the owner's
+CurseForge API key without showing it, keeps it in `/etc/fogat/curseforge.key`
+(readable only by the catalog service) and serves `https://catalog.xero.lol`:
+
+```sh
+cargo build --release -p fogat-catalog
+```
 
 ## Licence
 

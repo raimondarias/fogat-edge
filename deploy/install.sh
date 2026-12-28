@@ -3,7 +3,7 @@
 set -euo pipefail
 IP=${1:?public IPv4}
 # One user each, so that whoever broke into one could not read what the others keep
-for WHO in fogat fogat-edge fogat-relay fogat-maps; do
+for WHO in fogat fogat-edge fogat-relay fogat-maps fogat-catalog; do
   id $WHO >/dev/null 2>&1 || useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin $WHO
 done
 install -d -m 755 /opt/fogat/bin
@@ -11,7 +11,7 @@ install -d -m 755 /opt/fogat/bin
 install -d -m 755 /etc/fogat
 install -d -m 700 -o fogat -g fogat /var/lib/fogat
 R=/opt/fogat/src/fogat-edge/target/release
-install -m 755 $R/fogat-edge $R/fogat-auth /opt/fogat/bin/
+install -m 755 $R/fogat-edge $R/fogat-auth $R/fogat-catalog /opt/fogat/bin/
 if [ ! -f /etc/fogat/issuer.key ]; then
   /opt/fogat/bin/fogat-auth new-key /etc/fogat/issuer.key > /etc/fogat/issuer.pub
   chown fogat:fogat /etc/fogat/issuer.key

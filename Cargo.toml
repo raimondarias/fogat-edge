@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["edge", "auth", "relay"]
+members = ["edge", "auth", "relay", "catalog"]
 exclude = ["tests/bedrock-client", "tests/pc"]
 
 # Slow on purpose, and unbearable when not optimised

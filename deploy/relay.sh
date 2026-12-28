@@ -34,7 +34,7 @@ server {
     add_header Permissions-Policy "camera=(self), microphone=(), geolocation=()" always;
     add_header Referrer-Policy no-referrer always;
     add_header X-Content-Type-Options nosniff always;
-    add_header Strict-Transport-Security "max-age=31536000" always;
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains; preload" always;
     add_header Cache-Control \$fogat_cache always;
     gzip on; gzip_types text/css text/javascript application/wasm application/manifest+json;
     location / { try_files \$uri /index.html; }

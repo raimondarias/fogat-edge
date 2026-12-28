@@ -34,6 +34,8 @@ pub enum Problem {
     Discord,
     /// Nothing else would be left to come in with.
     OnlyDiscord,
+    /// Too many devices are already waiting to be approved.
+    Busy,
     Database(rusqlite::Error),
 }
 
@@ -506,12 +508,13 @@ impl Store {
             params![account, device],
             |r| r.get(0),
         )?;
-        if waiting < 3 {
-            t.execute(
-                "INSERT OR REPLACE INTO approvals VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![device, account, id, number, label, hash, now as i64],
-            )?;
+        if waiting >= 3 {
+            return Err(Problem::Busy);
         }
+        t.execute(
+            "INSERT OR REPLACE INTO approvals VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![device, account, id, number, label, hash, now as i64],
+        )?;
         Ok(t.commit()?)
     }
 

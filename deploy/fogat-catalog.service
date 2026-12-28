@@ -1,0 +1,35 @@
+[Unit]
+Description=Fogat catalog: CurseForge for Fogat, with the key kept here
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=fogat-catalog
+Group=fogat-catalog
+ExecStart=/opt/fogat/bin/fogat-catalog /etc/fogat/catalog.json
+Restart=always
+RestartSec=2
+UMask=0077
+MemoryMax=512M
+CPUQuota=100%
+LimitNOFILE=65536
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+InaccessiblePaths=-/var/lib/fogat -/etc/fogat/issuer.key -/etc/fogat/database.key
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

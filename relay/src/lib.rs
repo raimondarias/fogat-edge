@@ -33,12 +33,30 @@ const FROM_PHONE: (usize, Duration) = (512 * 1024, Duration::from_secs(10));
 /// And a PC: consoles and lists for all its phones.
 const FROM_PC: (usize, Duration) = (32 * 1024 * 1024, Duration::from_secs(10));
 const ROOMS: usize = 20_000;
+/// All the bytes waiting for phones, across every room. Dropping a slow phone
+/// frees its share at once.
+const MAX_QUEUED: u64 = 96 * 1024 * 1024;
+/// Frames a single phone may have waiting to be read.
+const PHONE_QUEUE: usize = 32;
+
+/// A frame waiting for its phone. Counts its bytes while it lives.
+struct Queued {
+    data: Bytes,
+    budget: Arc<AtomicU64>,
+}
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        self.budget.fetch_sub(self.data.len() as u64, Relaxed);
+    }
+}
 
 struct Room {
     id: u64,
     to_pc: mpsc::Sender<Frame>,
-    phones: Mutex<HashMap<u32, mpsc::Sender<Bytes>>>,
+    phones: Mutex<HashMap<u32, mpsc::Sender<Queued>>>,
     next: AtomicU32,
+    queued: Arc<AtomicU64>,
 }
 
 struct Relay {
@@ -47,6 +65,7 @@ struct Relay {
     next: AtomicU64,
     pcs: Arc<Limiter>,
     phones: Arc<Limiter>,
+    queued: Arc<AtomicU64>,
 }
 
 pub fn router(host: &str) -> Router {
@@ -57,6 +76,7 @@ pub fn router(host: &str) -> Router {
         next: AtomicU64::new(1),
         pcs: Limiter::new(minute, 60, 30),
         phones: Limiter::new(minute, 120, 60),
+        queued: Default::default(),
     });
     let watched = Arc::downgrade(&relay);
     tokio::spawn(async move {
@@ -84,7 +104,19 @@ fn sized(ws: WebSocketUpgrade) -> WebSocketUpgrade {
     ws.max_message_size(relay::LARGEST + 5).max_frame_size(relay::LARGEST + 5).max_write_buffer_size(1 << 20)
 }
 
+/// Browsers send the page's origin: only Fogat's own phone app may connect.
+/// Native clients do not send one.
+fn origin_allowed(relay: &Relay, headers: &HeaderMap) -> bool {
+    match headers.get("origin").and_then(|v| v.to_str().ok()) {
+        None => true,
+        Some(origin) => origin == format!("https://{}", relay.host),
+    }
+}
+
 async fn pc(State(relay): State<Arc<Relay>>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
+    if !origin_allowed(&relay, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     match enter(&relay.pcs, &headers) {
         Some(permit) => sized(ws).on_upgrade(move |socket| async move {
             let _permit = permit;
@@ -95,6 +127,9 @@ async fn pc(State(relay): State<Arc<Relay>>, headers: HeaderMap, ws: WebSocketUp
 }
 
 async fn phone(State(relay): State<Arc<Relay>>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
+    if !origin_allowed(&relay, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     match enter(&relay.phones, &headers) {
         Some(permit) => sized(ws).on_upgrade(move |socket| async move {
             let _permit = permit;
@@ -150,6 +185,7 @@ async fn serve_pc(relay: Arc<Relay>, mut socket: WebSocket) {
         to_pc,
         phones: Default::default(),
         next: AtomicU32::new(1),
+        queued: Arc::clone(&relay.queued),
     });
     {
         let mut rooms = lock(&relay.rooms);
@@ -189,10 +225,22 @@ async fn pass_pc(room: &Room, mut socket: WebSocket, outgoing: &mut mpsc::Receiv
                 }
                 match Frame::open(data)? {
                     Frame::Data(id, data) => {
-                        // A phone that does not keep up is let go: it comes back by itself
-                        let mut phones = lock(&room.phones);
-                        if phones.get(&id).is_some_and(|p| p.try_send(data).is_err()) {
-                            phones.remove(&id);
+                        // A phone that does not keep up is let go: it comes back by itself.
+                        // The bytes of all queues are bounded too.
+                        let bytes = data.len() as u64;
+                        let previous = room.queued.fetch_add(bytes, Relaxed);
+                        if previous.saturating_add(bytes) > MAX_QUEUED {
+                            room.queued.fetch_sub(bytes, Relaxed);
+                            lock(&room.phones).remove(&id);
+                        } else {
+                            let queued = Queued { data, budget: Arc::clone(&room.queued) };
+                            let mut phones = lock(&room.phones);
+                            if phones
+                                .get(&id)
+                                .is_some_and(|p| p.try_send(queued).is_err())
+                            {
+                                phones.remove(&id);
+                            }
                         }
                     }
                     Frame::Closed(id) => { lock(&room.phones).remove(&id); }
@@ -218,7 +266,7 @@ async fn serve_phone(relay: Arc<Relay>, mut socket: WebSocket) {
         return;
     };
     let id = room.next.fetch_add(1, Relaxed);
-    let (to_phone, mut outgoing) = mpsc::channel(256);
+    let (to_phone, mut outgoing) = mpsc::channel(PHONE_QUEUE);
     {
         let mut phones = lock(&room.phones);
         if phones.len() >= relay::PHONES {
@@ -233,7 +281,7 @@ async fn serve_phone(relay: Arc<Relay>, mut socket: WebSocket) {
     let _ = room.to_pc.send(Frame::Closed(id)).await;
 }
 
-async fn pass_phone(room: &Room, id: u32, mut socket: WebSocket, outgoing: &mut mpsc::Receiver<Bytes>) -> Option<()> {
+async fn pass_phone(room: &Room, id: u32, mut socket: WebSocket, outgoing: &mut mpsc::Receiver<Queued>) -> Option<()> {
     socket.send(Message::Text(relay::OPEN.into())).await.ok()?;
     let (mut sink, mut stream) = socket.split();
     let mut check = tokio::time::interval(PING);
@@ -254,7 +302,11 @@ async fn pass_phone(room: &Room, id: u32, mut socket: WebSocket, outgoing: &mut 
                 }
             }
             data = outgoing.recv() => match data {
-                Some(data) => write(&mut sink, Message::Binary(data)).await?,
+                Some(queued) => {
+                    let data = queued.data.clone();
+                    drop(queued);
+                    write(&mut sink, Message::Binary(data)).await?
+                }
                 None => {
                     // The PC sent it away or is gone
                     let frame = CloseFrame { code: close_code::NORMAL, reason: "".into() };

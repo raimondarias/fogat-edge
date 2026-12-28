@@ -151,7 +151,6 @@ async fn serve(shared: &Arc<Shared>, agent: &Arc<Agent>) -> Result<()> {
                 // The newest connection wins: it is the same PC coming back
                 all.insert(n.clone(), agent.clone());
             }
-            println!("{} names online", all.len());
         }
     };
     let packets = async {
