@@ -94,7 +94,6 @@ fn why(p: Problem) -> Response {
         Problem::Linked => no(StatusCode::CONFLICT, "linked"),
         Problem::NoAccount => no(StatusCode::FORBIDDEN, "credentials"),
         Problem::Merge => no(StatusCode::CONFLICT, "merge"),
-        Problem::Devices => no(StatusCode::CONFLICT, "devices"),
         Problem::Discord => no(StatusCode::CONFLICT, "discord-taken"),
         Problem::OnlyDiscord => no(StatusCode::CONFLICT, "discord-only"),
         Problem::Busy => no(StatusCode::TOO_MANY_REQUESTS, "slow"),

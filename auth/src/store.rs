@@ -10,7 +10,6 @@ const UNUSED: u64 = 120 * 86400;
 const UNUSED_ACCOUNT: u64 = 365 * 86400;
 /// How long another device has to approve a new one.
 pub const APPROVAL: u64 = 600;
-const DEVICES: i64 = 10;
 
 #[derive(Debug)]
 pub enum Problem {
@@ -29,7 +28,6 @@ pub enum Problem {
     NoAccount,
     /// This PC's names and the account's are more than allowed.
     Merge,
-    Devices,
     /// That Discord is in another account, or this one has another.
     Discord,
     /// Nothing else would be left to come in with.
@@ -127,10 +125,6 @@ fn link(t: &Transaction, account: i64, device: &str, label: &str, now: u64) -> D
         Some(a) if a == account => return Ok(()),
         Some(_) => return Err(Problem::Linked),
         None => {}
-    }
-    let used: i64 = t.query_row("SELECT count(*) FROM devices WHERE account = ?1", [account], |r| r.get(0))?;
-    if used >= DEVICES {
-        return Err(Problem::Devices);
     }
     let (from, to) = (format!("d:{device}"), format!("a:{account}"));
     if count(t, &from)? + count(t, &to)? > names::PER_DEVICE {
