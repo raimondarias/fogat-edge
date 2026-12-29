@@ -792,17 +792,39 @@ async fn download(
         };
         url = answer.data.as_deref().and_then(|u| app.cdn_url(u));
     }
-    let Some(url) = url else { return upstream() };
-    let response = match app
-        .cdn
-        .get(url)
-        .header("x-api-key", &app.key)
-        .header("accept-encoding", "identity")
-        .send()
-        .await
-    {
-        Ok(response) => response,
-        Err(_) => return upstream(),
+    // The CDN answers with a redirect to the file's real host. Follow a few,
+    // but only to another address the same check accepts.
+    let Some(mut url) = url else { return upstream() };
+    let mut hops = 0;
+    let response = loop {
+        let sent = match app
+            .cdn
+            .get(url.clone())
+            .header("x-api-key", &app.key)
+            .header("accept-encoding", "identity")
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(_) => return upstream(),
+        };
+        if !sent.status().is_redirection() {
+            break sent;
+        }
+        hops += 1;
+        if hops > 5 {
+            return upstream();
+        }
+        let next = sent
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|loc| url.join(loc).ok())
+            .and_then(|u| app.cdn_url(u.as_str()));
+        match next {
+            Some(next) => url = next,
+            None => return upstream(),
+        }
     };
     let status = response.status();
     if !status.is_success() {
@@ -933,6 +955,7 @@ mod tests {
             101 => (Some("https://evil.example/x.jar".to_string()), "Evil", true),
             102 => (None, "Fallback", true),
             103 => (Some(format!("{base}/cdn/ok")), "Gone", false),
+            104 => (Some(format!("{base}/cdn/redirect")), "Redirected", true),
             _ => (None, "Other", true),
         };
         json!({
@@ -1026,6 +1049,19 @@ mod tests {
         json!({ "data": url }).to_string()
     }
 
+    async fn fake_cdn_redirect(
+        State(fake): State<Arc<Fake>>,
+        uri: Uri,
+        headers: HeaderMap,
+    ) -> Response {
+        record(&fake, &uri, &headers);
+        Response::builder()
+            .status(StatusCode::FOUND)
+            .header("location", "/cdn/ok")
+            .body(Body::empty())
+            .unwrap()
+    }
+
     async fn fake_cdn(State(fake): State<Arc<Fake>>, uri: Uri, headers: HeaderMap) -> Response {
         record(&fake, &uri, &headers);
         Response::builder()
@@ -1046,6 +1082,7 @@ mod tests {
             .route("/v1/mods/{mod_id}/files/{file_id}", get(fake_file))
             .route("/v1/mods/{mod_id}/files/{file_id}/download-url", get(fake_download_url))
             .route("/cdn/ok", get(fake_cdn))
+            .route("/cdn/redirect", get(fake_cdn_redirect))
             .with_state(fake.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1303,6 +1340,22 @@ mod tests {
         assert_eq!(&bytes[..], b"mod-bytes");
         let seen = lock(&fake.seen);
         assert!(seen.iter().any(|s| s.path == "/v1/mods/1/files/102/download-url"));
+    }
+
+    #[tokio::test]
+    async fn download_follows_a_redirect_on_the_cdn() {
+        let (base, fake) = fake_upstream().await;
+        let app = app_at(&base, true);
+        let k = key();
+        let path = "/v1/curseforge/download/1/104";
+        let request = signed_request(&k, "GET", path, "", keys::now());
+        let response = router(app.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[..], b"mod-bytes");
+        let seen = lock(&fake.seen);
+        assert!(seen.iter().any(|s| s.path == "/cdn/redirect"));
+        assert!(seen.iter().any(|s| s.path == "/cdn/ok"));
     }
 
     #[tokio::test]
