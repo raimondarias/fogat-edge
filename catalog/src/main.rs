@@ -25,6 +25,8 @@ const WINDOW: u64 = 600;
 const PER_IP: u32 = 600;
 const PER_DEVICE: u32 = 240;
 const DOWNLOADS_PER_DEVICE: u32 = 60;
+/// CurseForge does not go further in a search.
+const MOST_RESULTS: u32 = 10_000;
 /// Downloads being sent from CurseForge at once.
 const DOWNLOADS: usize = 8;
 
@@ -242,14 +244,24 @@ impl App {
     /// never written down or put in an address.
     async fn get_json<T: DeserializeOwned>(&self, path: &str, query: &[(&str, String)]) -> Result<T, Response> {
         let url = format!("{}{}", self.api, path);
-        let mut request = self
-            .client
-            .get(url)
-            .header("x-api-key", &self.key)
-            .header("accept", "application/json");
+        let mut request = self.client.get(url);
         if !query.is_empty() {
             request = request.query(query);
         }
+        self.answer(request).await
+    }
+
+    async fn post_json<T: DeserializeOwned>(&self, path: &str, body: &Value) -> Result<T, Response> {
+        let request = self
+            .client
+            .post(format!("{}{}", self.api, path))
+            .header("content-type", "application/json")
+            .body(body.to_string());
+        self.answer(request).await
+    }
+
+    async fn answer<T: DeserializeOwned>(&self, request: reqwest::RequestBuilder) -> Result<T, Response> {
+        let request = request.header("x-api-key", &self.key).header("accept", "application/json");
         let response = request.send().await.map_err(|_| upstream())?;
         let status = response.status();
         if !status.is_success() {
@@ -316,6 +328,8 @@ struct CfMod {
     #[serde(default)]
     latest_files_indexes: Vec<CfFileIndex>,
     #[serde(default)]
+    latest_files: Vec<CfFile>,
+    #[serde(default)]
     categories: Vec<CfCategory>,
 }
 
@@ -380,6 +394,23 @@ struct CfFile {
     hashes: Vec<CfHash>,
     #[serde(default)]
     dependencies: Vec<CfFileDependency>,
+    /// The same version prepared by its author for a server.
+    #[serde(default)]
+    server_pack_file_id: Option<u32>,
+}
+
+impl CfFile {
+    fn server_pack(&self) -> Option<u32> {
+        self.server_pack_file_id.filter(|id| *id != 0)
+    }
+}
+
+impl CfMod {
+    fn has_server_pack(&self) -> bool {
+        self.latest_files
+            .iter()
+            .any(|file| file.server_pack().is_some() && file.download_url.is_some())
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -569,6 +600,22 @@ fn map_file(file: &CfFile, project_id: u32) -> Option<VersionInfo> {
     })
 }
 
+/// A version of a modpack whose file is the one for servers.
+fn map_server_pack(file: &CfFile, packs: &[CfFile], project_id: u32) -> Option<VersionInfo> {
+    let wanted = file.server_pack()?;
+    let pack = packs.iter().find(|pack| pack.id == wanted)?;
+    // Without an address its author does not let other apps download it.
+    pack.download_url.as_ref()?;
+    let mut version = map_file(file, project_id)?;
+    let server = map_file(pack, project_id)?;
+    version.files = server.files;
+    version.dependencies = Vec::new();
+    if version.loaders.is_empty() {
+        version.loaders = server.loaders;
+    }
+    Some(version)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SearchRequest {
@@ -603,7 +650,7 @@ async fn do_search(app: &App, request: SearchRequest) -> Result<Value, Response>
         return Err(invalid());
     }
     let end = request.offset.checked_add(request.limit).ok_or_else(invalid)?;
-    if end > 10_000 {
+    if end > MOST_RESULTS {
         return Err(invalid());
     }
     if let Some(version) = &request.game_version {
@@ -614,8 +661,6 @@ async fn do_search(app: &App, request: SearchRequest) -> Result<Value, Response>
     let mut query: Vec<(&str, String)> = vec![
         ("gameId", "432".into()),
         ("classId", class_id.to_string()),
-        ("index", request.offset.to_string()),
-        ("pageSize", request.limit.to_string()),
         ("sortField", sort_field.to_string()),
         ("sortOrder", "desc".into()),
         ("searchFilter", request.query),
@@ -626,7 +671,10 @@ async fn do_search(app: &App, request: SearchRequest) -> Result<Value, Response>
     if let Some(kind) = loader_type(&request.loaders) {
         query.push(("modLoaderType", kind.to_string()));
     }
-    let answer: SearchAnswer = app.get_json("/v1/mods/search", &query).await?;
+    if request.kind == "modpack" {
+        return server_modpacks(app, query, request.limit, request.offset).await;
+    }
+    let answer = search_page(app, &query, request.offset, request.limit).await?;
     let hits: Vec<ProjectSummary> = answer
         .data
         .into_iter()
@@ -634,6 +682,46 @@ async fn do_search(app: &App, request: SearchRequest) -> Result<Value, Response>
         .map(ProjectSummary::from)
         .collect();
     Ok(json!({ "hits": hits, "total": answer.pagination.total_count }))
+}
+
+async fn search_page(app: &App, query: &[(&str, String)], index: u32, size: u32) -> Result<SearchAnswer, Response> {
+    let mut query = query.to_vec();
+    query.push(("index", index.to_string()));
+    query.push(("pageSize", size.to_string()));
+    app.get_json("/v1/mods/search", &query).await
+}
+
+/// CurseForge cannot search only modpacks with a server pack, about half of
+/// them: each page is taken from twice as many projects, so its number of
+/// results varies and the total is an estimate unless everything fits in one.
+async fn server_modpacks(app: &App, query: Vec<(&str, String)>, limit: u32, offset: u32) -> Result<Value, Response> {
+    let (start, end) = (offset * 2, (offset + limit) * 2);
+    let end = end.min(MOST_RESULTS);
+    if start >= end {
+        return Ok(json!({ "hits": [], "total": MOST_RESULTS / 2 }));
+    }
+    let middle = end.min(start + 50);
+    let (first, second) = tokio::join!(search_page(app, &query, start, middle - start), async {
+        if middle == end {
+            return Ok(None);
+        }
+        search_page(app, &query, middle, end - middle).await.map(Some)
+    });
+    let first = first?;
+    let all = first.pagination.total_count;
+    let hits: Vec<ProjectSummary> = first
+        .data
+        .into_iter()
+        .chain(second?.map(|page| page.data).unwrap_or_default())
+        .filter(|m| m.allow_mod_distribution != Some(false) && m.has_server_pack())
+        .map(ProjectSummary::from)
+        .collect();
+    let total = if start == 0 && all <= u64::from(end) {
+        hits.len() as u64
+    } else {
+        all.min(u64::from(MOST_RESULTS)).div_ceil(2)
+    };
+    Ok(json!({ "hits": hits, "total": total }))
 }
 
 async fn search(State(app): State<Arc<App>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
@@ -660,6 +748,9 @@ struct VersionsRequest {
     loaders: Vec<String>,
     #[serde(default)]
     file_id: Option<u32>,
+    /// Only the versions of a modpack with a server pack, and that file.
+    #[serde(default)]
+    server_pack: bool,
 }
 
 async fn do_versions(app: &App, request: VersionsRequest) -> Result<Value, Response> {
@@ -689,6 +780,19 @@ async fn do_versions(app: &App, request: VersionsRequest) -> Result<Value, Respo
             app.get_json(&format!("/v1/mods/{}/files", request.project_id), &query).await?;
         answer.data.ok_or_else(upstream)?
     };
+    if request.server_pack {
+        let ids: Vec<u32> = files.iter().filter_map(CfFile::server_pack).collect();
+        if ids.is_empty() {
+            return Ok(json!({ "versions": [] }));
+        }
+        let packs: Envelope<Vec<CfFile>> = app.post_json("/v1/mods/files", &json!({ "fileIds": ids })).await?;
+        let packs = packs.data.ok_or_else(upstream)?;
+        let versions: Vec<VersionInfo> = files
+            .iter()
+            .filter_map(|file| map_server_pack(file, &packs, request.project_id))
+            .collect();
+        return Ok(json!({ "versions": versions }));
+    }
     let versions: Vec<VersionInfo> = files
         .iter()
         .filter_map(|file| map_file(file, request.project_id))
@@ -956,6 +1060,8 @@ mod tests {
             102 => (None, "Fallback", true),
             103 => (Some(format!("{base}/cdn/ok")), "Gone", false),
             104 => (Some(format!("{base}/cdn/redirect")), "Redirected", true),
+            200 | 201 => (Some(format!("{base}/cdn/ok")), "Pack 8.8", true),
+            300 => (Some(format!("{base}/cdn/ok")), "Server 8.8", true),
             _ => (None, "Other", true),
         };
         json!({
@@ -968,7 +1074,8 @@ mod tests {
             "gameVersions": ["1.21.1", "Fabric", "Client"],
             "fileDate": "2026-01-02T03:04:05Z",
             "downloadCount": 42,
-            "fileLength": 1024,
+            "fileLength": if file_id == 300 { 9 } else { 1024 },
+            "serverPackFileId": match file_id { 200 => json!(300), 201 => json!(301), _ => Value::Null },
             "downloadUrl": url,
             "hashes": [{ "value": "ABCDEF", "algo": 1 }, { "value": "md5", "algo": 2 }],
             "dependencies": [{ "modId": 55, "relationType": 3 }, { "modId": 66, "relationType": 2 }]
@@ -977,6 +1084,18 @@ mod tests {
 
     async fn fake_search(State(fake): State<Arc<Fake>>, uri: Uri, headers: HeaderMap) -> String {
         record(&fake, &uri, &headers);
+        if uri.query().unwrap_or("").contains("classId=4471") {
+            let mut pack = mod_json(20, true);
+            pack["latestFiles"] = json!([file_json("https://x", 20, 100), file_json("https://x", 20, 200)]);
+            let mut client = mod_json(21, true);
+            client["latestFiles"] = json!([file_json("https://x", 21, 100)]);
+            let many = uri.query().unwrap_or("").contains("searchFilter=many");
+            return json!({
+                "data": [pack, client],
+                "pagination": { "totalCount": if many { 9000 } else { 2 } }
+            })
+            .to_string();
+        }
         let mut bad_icon = mod_json(12, true);
         bad_icon["logo"] = json!({
             "thumbnailUrl": "http://mediafilez.forgecdn.net/x.png",
@@ -1017,7 +1136,20 @@ mod tests {
         record(&fake, &uri, &headers);
         let base = lock(&fake.base).clone();
         let id: u32 = mod_id.parse().unwrap();
+        if id == 20 {
+            let list = [100, 200, 201].map(|file| file_json(&base, id, file));
+            return json!({ "data": list }).to_string();
+        }
         json!({ "data": [file_json(&base, id, 100), file_json(&base, id, 103)] }).to_string()
+    }
+
+    async fn fake_some_files(State(fake): State<Arc<Fake>>, uri: Uri, headers: HeaderMap, body: Bytes) -> String {
+        record(&fake, &uri, &headers);
+        let base = lock(&fake.base).clone();
+        let asked: Value = serde_json::from_slice(&body).unwrap();
+        let ids = asked["fileIds"].as_array().unwrap();
+        let list: Vec<Value> = ids.iter().map(|id| file_json(&base, 20, id.as_u64().unwrap() as u32)).collect();
+        json!({ "data": list }).to_string()
     }
 
     async fn fake_file(
@@ -1077,6 +1209,7 @@ mod tests {
         let site = Router::new()
             .route("/v1/mods/search", get(fake_search))
             .route("/v1/mods", get(fake_mods))
+            .route("/v1/mods/files", post(fake_some_files))
             .route("/v1/mods/{mod_id}", get(fake_mod))
             .route("/v1/mods/{mod_id}/files", get(fake_files))
             .route("/v1/mods/{mod_id}/files/{file_id}", get(fake_file))
@@ -1276,6 +1409,54 @@ mod tests {
         let blocked = json!({ "projectId": 2 }).to_string();
         let (status, value) = call(&app, &k, "POST", "/v1/curseforge/versions", &blocked, now).await;
         assert_eq!((status, value["error"].as_str()), (403, Some("nodist")));
+    }
+
+    #[tokio::test]
+    async fn only_modpacks_with_a_server_pack_are_found() {
+        let (base, fake) = fake_upstream().await;
+        let app = app_at(&base, false);
+        let k = key();
+        let ask = |query: &str, limit: u32, offset: u32| {
+            json!({ "kind": "modpack", "query": query, "limit": limit, "offset": offset }).to_string()
+        };
+        let path = "/v1/curseforge/search";
+        let (status, value) = call(&app, &k, "POST", path, &ask("x", 20, 0), keys::now()).await;
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(value["hits"][0]["projectId"], "cf:20");
+        assert_eq!(value["total"], 1, "everything was seen, so the total is exact");
+
+        lock(&fake.seen).clear();
+        let (status, value) = call(&app, &k, "POST", path, &ask("many", 50, 100), keys::now()).await;
+        assert_eq!((status, value["total"].as_u64()), (200, Some(4500)));
+        let mut pages: Vec<String> = lock(&fake.seen).iter().map(|s| s.query.clone()).collect();
+        pages.sort();
+        assert_eq!(pages.len(), 2);
+        assert!(pages[0].contains("index=200&pageSize=50") && pages[1].contains("index=250&pageSize=50"));
+
+        let (status, value) = call(&app, &k, "POST", path, &ask("many", 50, 6000), keys::now()).await;
+        assert_eq!((status, value["hits"].as_array().unwrap().len()), (200, 0));
+    }
+
+    #[tokio::test]
+    async fn versions_of_a_modpack_carry_its_server_pack() {
+        let (base, _) = fake_upstream().await;
+        let app = app_at(&base, false);
+        let k = key();
+        let body = json!({ "projectId": 20, "serverPack": true }).to_string();
+        let (status, value) = call(&app, &k, "POST", "/v1/curseforge/versions", &body, keys::now()).await;
+        assert_eq!(status, 200, "{value}");
+        let versions = value["versions"].as_array().unwrap();
+        assert_eq!(versions.len(), 1, "without a pack, or without its address, it is left out");
+        assert_eq!(versions[0]["id"], "cf:20:200");
+        assert_eq!(versions[0]["versionNumber"], "Pack 8.8");
+        assert_eq!(versions[0]["files"][0]["url"], "cf:20:300");
+        assert_eq!(versions[0]["files"][0]["size"], 9);
+        assert_eq!(versions[0]["dependencies"], json!([]));
+
+        let body = json!({ "projectId": 1, "serverPack": true }).to_string();
+        let (status, value) = call(&app, &k, "POST", "/v1/curseforge/versions", &body, keys::now()).await;
+        assert_eq!((status, value["versions"].as_array().unwrap().len()), (200, 0));
     }
 
     #[tokio::test]
