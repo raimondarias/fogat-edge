@@ -30,6 +30,12 @@ pub enum Problem {
     Merge,
     /// That Discord is in another account, or this one has another.
     Discord,
+    /// To invite, the account needs a Discord, so that the guest sees whose it is.
+    NoDiscord,
+    /// Too many people invited, or too many invitations for one person.
+    Guests,
+    /// The one who invites is the guest.
+    Yourself,
     /// Nothing else would be left to come in with.
     OnlyDiscord,
     /// Too many devices are already waiting to be approved.
@@ -76,7 +82,7 @@ pub struct Account {
     pub waiting: Vec<Waiting>,
 }
 
-pub struct Store(Connection);
+pub struct Store(pub(crate) Connection);
 
 fn account_of(c: &Connection, device: &str) -> Done<Option<i64>> {
     Ok(c.query_row("SELECT account FROM devices WHERE device = ?1", [device], |r| r.get(0)).optional()?)
@@ -254,6 +260,7 @@ impl Store {
             )?;
         }
         c.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS accounts_discord ON accounts (discord);")?;
+        c.execute_batch(crate::guests::TABLES)?;
         Ok(Self(c))
     }
 
@@ -535,13 +542,18 @@ impl Store {
     pub fn unlink(&mut self, device: &str, which: &str) -> Done {
         let id = account_of(&self.0, device)?.ok_or(Problem::NoAccount)?;
         let n = self.0.execute("DELETE FROM devices WHERE account = ?1 AND device = ?2", params![id, which])?;
-        if n == 0 { Err(Problem::NotYours) } else { Ok(()) }
+        if n == 0 {
+            return Err(Problem::NotYours);
+        }
+        self.0.execute("DELETE FROM invitations WHERE device = ?1", [which])?;
+        Ok(())
     }
 
     pub fn delete(&mut self, device: &str, now: u64) -> Done {
         let t = self.0.transaction()?;
         let id = account_of(&t, device)?.ok_or(Problem::NoAccount)?;
         t.execute("UPDATE names SET freed = ?2 WHERE owner = ?1 AND freed IS NULL", params![format!("a:{id}"), now as i64])?;
+        t.execute("DELETE FROM invitations WHERE device IN (SELECT device FROM devices WHERE account = ?1)", [id])?;
         t.execute("DELETE FROM accounts WHERE id = ?1", [id])?;
         Ok(t.commit()?)
     }

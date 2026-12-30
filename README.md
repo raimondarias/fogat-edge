@@ -39,6 +39,7 @@ phone  ──► app.xero.lol  (relay) ◄── one connection out ── Fogat
 | **The phone** | Encrypted between the phone and your computer with the Noise protocol. The relay sees identifiers, sizes and times. | Nothing |
 | **Names** | | The name, its region and ports, the public key of your computer and the day it was last used |
 | **Account** (optional) | | Your username, the password as an Argon2id hash, digests of the recovery codes, and the label and public key of each computer. With Discord, your Discord id and name |
+| **People you give access to** a server | What they do travels like the phone, encrypted up to your computer, which decides what each one may do | Their Discord id and name, your Discord name, the server's name and type, the permissions you chose, and a digest of the secret of each browser they signed in with. Removing the access deletes the invitation |
 | **Comments** you send | | They go to our private Discord channel, with the files you attach |
 
 - No email address, no real name, no analytics and no advertising.

@@ -25,8 +25,8 @@ pub struct Settings {
 
 struct Asked {
     device: String,
-    port: u16,
-    path: String,
+    /// Where the browser goes at the end, up to the ticket itself.
+    address: String,
     until: u64,
 }
 
@@ -62,12 +62,25 @@ pub struct Back {
 impl Desk {
     /// Returns the state that identifies this trip.
     pub fn ask(&mut self, device: &str, port: u16, path: &str, now: u64) -> Option<String> {
+        if port < 1024 || path.len() != 32 || !path.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        self.leave(device, format!("http://127.0.0.1:{port}/{path}?"), now)
+    }
+
+    /// The same for a page of ours. The ticket goes after the `#`, which no
+    /// server gets to see, and `device` stands for a secret of that browser.
+    pub fn ask_page(&mut self, device: &str, page: &str, now: u64) -> Option<String> {
+        self.leave(device, format!("{page}/#"), now)
+    }
+
+    fn leave(&mut self, device: &str, address: String, now: u64) -> Option<String> {
         self.asked.retain(|_, a| a.until > now && a.device != device);
-        if self.asked.len() >= MOST || port < 1024 || path.len() != 32 || !path.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if self.asked.len() >= MOST {
             return None;
         }
         let state = token()?;
-        let asked = Asked { device: device.into(), port, path: path.into(), until: now + LASTS };
+        let asked = Asked { device: device.into(), address, until: now + LASTS };
         self.asked.insert(state.clone(), asked);
         Some(state)
     }
@@ -75,7 +88,7 @@ impl Desk {
     /// Each state works once.
     pub fn back(&mut self, state: &str, now: u64) -> Option<Back> {
         let a = self.asked.remove(state).filter(|a| a.until > now)?;
-        Some(Back { device: a.device, address: format!("http://127.0.0.1:{}/{}", a.port, a.path) })
+        Some(Back { device: a.device, address: a.address })
     }
 
     /// The address with the ticket for that person.
@@ -86,7 +99,7 @@ impl Desk {
         }
         let ticket = token()?;
         self.tickets.insert(ticket.clone(), Ticket { device: back.device.clone(), person, until: now + LASTS });
-        Some(format!("{}?ticket={ticket}", back.address))
+        Some(format!("{}ticket={ticket}", back.address))
     }
 
     pub fn look(&self, ticket: &str, device: &str, now: u64) -> Option<Person> {
@@ -100,7 +113,7 @@ impl Desk {
 
 impl Back {
     pub fn refused(&self) -> String {
-        format!("{}?refused=1", self.address)
+        format!("{}refused=1", self.address)
     }
 }
 

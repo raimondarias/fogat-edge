@@ -3,6 +3,7 @@
 //! subdomains outlive any of them.
 mod discord;
 mod feedback;
+mod guests;
 mod secrets;
 mod store;
 
@@ -15,6 +16,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use discord::{Desk, Discord};
+use fogat_protocol::guests::{Badge, BADGE_SECONDS};
 use fogat_protocol::{keys, names};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -24,6 +26,8 @@ use store::{Problem, Store};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
+/// The page of the guests. Another one can only be tried in a debug build.
+const PANEL: &str = "https://app.xero.lol";
 const PASS_SECONDS: u64 = 3600;
 const DAY: u64 = 86400;
 const QUARTER: u64 = 900;
@@ -66,6 +70,7 @@ struct App {
     discord: Option<Discord>,
     desk: Mutex<Desk>,
     feedback: Option<feedback::Channel>,
+    panel: String,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -95,6 +100,9 @@ fn why(p: Problem) -> Response {
         Problem::NoAccount => no(StatusCode::FORBIDDEN, "credentials"),
         Problem::Merge => no(StatusCode::CONFLICT, "merge"),
         Problem::Discord => no(StatusCode::CONFLICT, "discord-taken"),
+        Problem::NoDiscord => no(StatusCode::CONFLICT, "discord-needed"),
+        Problem::Guests => no(StatusCode::CONFLICT, "guests"),
+        Problem::Yourself => no(StatusCode::CONFLICT, "yourself"),
         Problem::OnlyDiscord => no(StatusCode::CONFLICT, "discord-only"),
         Problem::Busy => no(StatusCode::TOO_MANY_REQUESTS, "slow"),
         Problem::Database(e) => {
@@ -117,6 +125,7 @@ impl App {
             discord,
             desk: Default::default(),
             feedback: None,
+            panel: PANEL.into(),
         })
     }
 
@@ -220,6 +229,32 @@ struct Decision {
 #[derive(Deserialize)]
 struct Which {
     device: String,
+}
+
+#[derive(Deserialize)]
+struct Withdrawal {
+    person: String,
+    server: i64,
+}
+
+/// What a browser sends. Each request uses some of it.
+#[derive(Deserialize)]
+struct FromBrowser {
+    /// The digest that stands for its secret, and later the secret itself.
+    #[serde(default)]
+    challenge: String,
+    #[serde(default)]
+    verifier: String,
+    #[serde(default)]
+    ticket: String,
+    /// An invitation.
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    accept: bool,
+    /// The public key it made for that PC.
+    #[serde(default)]
+    key: String,
 }
 
 /// Extra things an answer may carry, besides the pass.
@@ -452,9 +487,122 @@ fn act(app: &App, who: &str, ip: &str, method: &Method, path: &str, body: &[u8])
             store().decide(who, &d.id, d.approve, now).map_err(why)?;
         }
         ("POST", "/v1/account/unlink") => store().unlink(who, &parse::<Which>(body)?.device).map_err(why)?,
+        ("POST", "/v1/guests/invite") => {
+            let invite: guests::Invite = parse(body)?;
+            if !invite.is_sane(now) {
+                return Err(no(StatusCode::BAD_REQUEST, "request"));
+            }
+            if !app.allow("invites", ip, 120, DAY) || !app.allow("invites", who, 60, DAY) {
+                return Err(slow());
+            }
+            store().invite(who, &invite, now).map_err(why)?;
+            extra.insert("guests".into(), json!(store().sent(who).map_err(why)?));
+        }
+        ("POST", "/v1/guests/withdraw") => {
+            let w: Withdrawal = parse(body)?;
+            store().withdraw(who, &w.person, w.server).map_err(why)?;
+            extra.insert("guests".into(), json!(store().sent(who).map_err(why)?));
+        }
+        ("POST", "/v1/guests/list") => {
+            extra.insert("guests".into(), json!(store().sent(who).map_err(why)?));
+        }
         _ => return Err(no(StatusCode::NOT_FOUND, "request")),
     }
     Ok(extra)
+}
+
+/// What a guest does from their browser. There is no cookie: the page itself
+/// sends its secret, so no other page can do anything in its name.
+fn browse(app: &App, ip: &str, token: &str, path: &str, body: &[u8]) -> Result<serde_json::Value, Response> {
+    let now = keys::now();
+    let b: FromBrowser = parse(body)?;
+    let store = || lock(&app.store);
+    match path {
+        "/v1/web/discord" => {
+            let Some(discord) = &app.discord else { return Err(no(StatusCode::NOT_FOUND, "discord-off")) };
+            if !app.allow("trips", ip, 40, QUARTER) {
+                return Err(slow());
+            }
+            if !keys::is_public_key(&b.challenge) {
+                return Err(no(StatusCode::BAD_REQUEST, "request"));
+            }
+            let state = lock(&app.desk).ask_page(&format!("web:{}", b.challenge), &app.panel, now);
+            let state = state.ok_or_else(slow)?;
+            return Ok(json!({ "url": discord.door(&state).ok_or_else(broken)? }));
+        }
+        "/v1/web/enter" => {
+            if !app.allow("enter", ip, 40, QUARTER) {
+                return Err(slow());
+            }
+            let person = lock(&app.desk).look(&b.ticket, &guests::traveller(&b.verifier), now);
+            let person = person.ok_or_else(|| no(StatusCode::FORBIDDEN, "ticket"))?;
+            lock(&app.desk).spend(&b.ticket);
+            let token = store().open_session(&person.id, &person.name, now).map_err(why)?.ok_or_else(broken)?;
+            return Ok(json!({ "session": token, "name": person.name, "person": person.id }));
+        }
+        _ => {}
+    }
+    let me = store().session(token, now).map_err(why)?.ok_or_else(|| no(StatusCode::UNAUTHORIZED, "session"))?;
+    match path {
+        "/v1/web/invitations" => {}
+        "/v1/web/answer" => store().reply(&me, &b.id, b.accept).map_err(why)?,
+        "/v1/web/badge" => {
+            if !app.allow("badge", &me.person, 60, QUARTER) {
+                return Err(slow());
+            }
+            if !keys::is_public_key(&b.key) {
+                return Err(no(StatusCode::BAD_REQUEST, "request"));
+            }
+            let room = store().room_for(&me.person, &b.id, now).map_err(why)?;
+            let badge = Badge { person: me.person, name: me.name, key: b.key, room, expires: now + BADGE_SECONDS };
+            return Ok(json!({ "badge": badge.seal(&app.issuer).ok_or_else(broken)? }));
+        }
+        "/v1/web/leave" => {
+            store().close_session(token).map_err(why)?;
+            return Ok(json!({}));
+        }
+        _ => return Err(no(StatusCode::NOT_FOUND, "request")),
+    }
+    let all = store().received(&me.person, now).map_err(why)?;
+    Ok(json!({ "person": me.person, "name": me.name, "invitations": all }))
+}
+
+/// Only the page of the guests may read the answers.
+async fn from_browser(State(app): State<Arc<App>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
+    let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+    if text("origin") != app.panel {
+        return no(StatusCode::FORBIDDEN, "origin");
+    }
+    let panel = app.panel.clone();
+    let mut answer = if method == Method::OPTIONS {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        let ip = address(&headers);
+        let token = text("authorization").strip_prefix("Bearer ").unwrap_or_default().to_string();
+        if app.allow("all", &ip, 600, QUARTER) {
+            let path = uri.path().to_string();
+            let done = tokio::task::spawn_blocking(move || match browse(&app, &ip, &token, &path, &body) {
+                Ok(v) => yes(v),
+                Err(r) => r,
+            });
+            done.await.unwrap_or_else(|_| broken())
+        } else {
+            slow()
+        }
+    };
+    let all = [
+        ("access-control-allow-origin", panel.as_str()),
+        ("access-control-allow-methods", "POST"),
+        ("access-control-allow-headers", "authorization, content-type"),
+        ("access-control-max-age", "86400"),
+        ("vary", "origin"),
+    ];
+    for (name, value) in all {
+        if let Ok(value) = value.parse() {
+            answer.headers_mut().insert(name, value);
+        }
+    }
+    answer
 }
 
 /// nginx puts the real address here; this service only listens on the machine itself
@@ -602,6 +750,8 @@ fn router(app: Arc<App>) -> Router {
         .route("/v1/names", axum::routing::post(handle).delete(handle))
         .route("/v1/ports", axum::routing::post(handle).delete(handle))
         .route("/v1/account/{what}", axum::routing::post(handle))
+        .route("/v1/guests/{what}", axum::routing::post(handle))
+        .route("/v1/web/{what}", axum::routing::post(from_browser).options(from_browser))
         .layer(DefaultBodyLimit::max(4096))
         // Up to 1500 characters, of up to four bytes, some of them escaped
         .route("/v1/feedback", axum::routing::post(comment).layer(DefaultBodyLimit::max(16384)))
@@ -651,6 +801,9 @@ async fn main() -> Result<()> {
         app.feedback = Some(feedback::Channel::new(&std::fs::read_to_string(path)?).context("bad feedback address")?);
     }
     println!("feedback {}", if app.feedback.is_some() { "on" } else { "off" });
+    if let Some(panel) = std::env::var("FOGAT_TEST_PANEL").ok().filter(|_| cfg!(debug_assertions)) {
+        app.panel = panel;
+    }
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     println!("ready on {}", config.listen);
     axum::serve(listener, router(Arc::new(app)))
@@ -915,5 +1068,138 @@ mod tests {
         assert!(visit(format!("state={used}&code=bad")).await.1.ends_with("?refused=1"));
         assert_eq!(visit(format!("state={used}&code=77")).await, (400, String::new()));
         assert_eq!(visit("state=made-up&code=77".into()).await.0, 400);
+    }
+
+    #[tokio::test]
+    async fn a_guest_signs_in_answers_and_gets_a_badge() {
+        const OWNER: &str = "111111111111111111";
+        const ANA: &str = "222222222222222222";
+        let file = std::env::temp_dir().join(format!("fogat-guests-{}", std::process::id()));
+        std::fs::write(&file, "secret").unwrap();
+        let settings = discord::Settings {
+            client_id: "123".into(),
+            client_secret: file.to_string_lossy().into(),
+            redirect: "https://auth.example/discord".into(),
+        };
+        let discord = Discord::new(settings, &fake_discord().await).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let app = Arc::new(App::new(Store::in_memory(), key(), vec![], Some(discord)).unwrap());
+        let (pc, other, t) = (key(), key(), keys::now());
+        let web = |what: &str, token: &str, body: serde_json::Value| {
+            let r = Request::post(format!("/v1/web/{what}"))
+                .header("origin", PANEL)
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let app = app.clone();
+            async move {
+                let r = router(app).oneshot(r).await.unwrap();
+                assert_eq!(r.headers()["access-control-allow-origin"], PANEL);
+                let s = r.status().as_u16();
+                (s, serde_json::from_slice::<serde_json::Value>(&r.into_body().collect().await.unwrap().to_bytes()).unwrap_or_default())
+            }
+        };
+        let guests = |k, what: &str, body: serde_json::Value| {
+            let (app, path, body) = (app.clone(), format!("/v1/guests/{what}"), body.to_string());
+            async move { call(&app, k, "POST", &path, &body, t).await }
+        };
+        // From another page nothing is even read
+        let r = Request::post("/v1/web/invitations").header("origin", "https://evil.example").body(Body::from("{}")).unwrap();
+        assert_eq!(router(app.clone()).oneshot(r).await.unwrap().status().as_u16(), 403);
+
+        // Signing in: the ticket is only good with the secret of that browser
+        let verifier = "a-secret-of-this-browser";
+        let challenge = guests::traveller(verifier).split_off(4);
+        let (s, v) = web("discord", "", json!({ "challenge": challenge })).await;
+        assert_eq!(s, 200, "{v}");
+        let state = v["url"].as_str().unwrap().split("state=").nth(1).unwrap().to_string();
+        let r = Request::get(format!("/discord?state={state}&code={ANA}")).body(Body::empty()).unwrap();
+        let r = router(app.clone()).oneshot(r).await.unwrap();
+        let to = r.headers()["location"].to_str().unwrap().to_string();
+        let ticket = to.strip_prefix("https://app.xero.lol/#ticket=").unwrap().to_string();
+        assert_eq!(web("enter", "", json!({ "ticket": ticket, "verifier": "another" })).await.0, 403);
+        let (s, v) = web("enter", "", json!({ "ticket": ticket, "verifier": verifier })).await;
+        assert_eq!((s, v["person"].as_str()), (200, Some(ANA)));
+        assert_eq!(web("enter", "", json!({ "ticket": ticket, "verifier": verifier })).await.0, 403, "once");
+        let ana = v["session"].as_str().unwrap().to_string();
+        assert_eq!(web("invitations", "wrong", json!({})).await.0, 401);
+
+        // Inviting takes an account with a Discord
+        let mine = fogat_protocol::relay::room_of(&pc.public());
+        let invite = |person: &str, may: serde_json::Value| {
+            json!({ "person": person, "server": 3, "name": "Survival", "kind": "Paper", "may": may, "until": null, "room": mine, "pc": pc.public() })
+        };
+        assert_eq!(guests(&pc, "invite", invite(ANA, json!(["power"]))).await.1["error"], "discord-needed");
+        lock(&app.store).register_with_discord(&pc.public(), "PC", "owner", (OWNER, "Owner"), &[], t).unwrap();
+        assert_eq!(guests(&pc, "invite", invite(OWNER, json!([]))).await.1["error"], "yourself");
+        assert_eq!(guests(&pc, "invite", invite("12", json!([]))).await.0, 400);
+        assert_eq!(guests(&pc, "invite", invite(ANA, json!(["<b>"]))).await.0, 400);
+        let (s, v) = guests(&pc, "invite", invite(ANA, json!(["power"]))).await;
+        assert_eq!((s, v["guests"][0]["state"].as_str()), (200, Some("pending")));
+
+        let (_, v) = web("invitations", &ana, json!({})).await;
+        let one = &v["invitations"][0];
+        assert_eq!((one["host"].as_str(), one["name"].as_str(), one["accepted"].as_bool()), (Some("Owner"), Some("Survival"), Some(false)));
+        let id = one["id"].as_str().unwrap().to_string();
+        let device = key().public();
+        assert_eq!(web("badge", &ana, json!({ "id": id, "key": device })).await.0, 404, "not accepted yet");
+        // Somebody else cannot answer it
+        let eva = lock(&app.store).open_session("333333333333333333", "eva", t).unwrap().unwrap();
+        assert_eq!(web("answer", &eva, json!({ "id": id, "accept": true })).await.0, 404);
+        assert_eq!(web("answer", &ana, json!({ "id": id, "accept": true })).await.0, 200);
+        assert_eq!(web("badge", &eva, json!({ "id": id, "key": device })).await.0, 404);
+        let (s, v) = web("badge", &ana, json!({ "id": id, "key": device })).await;
+        assert_eq!(s, 200, "{v}");
+        let badge = Badge::open(v["badge"].as_str().unwrap(), &app.issuer.public(), keys::now()).unwrap();
+        assert_eq!((badge.person.as_str(), &badge.key, &badge.room), (ANA, &device, &mine));
+
+        // Changing it keeps the answer, and only its own PC can take it back
+        let (_, v) = guests(&pc, "invite", invite(ANA, json!(["power", "console"]))).await;
+        assert_eq!((v["guests"][0]["state"].as_str(), v["guests"].as_array().unwrap().len()), (Some("accepted"), 1));
+        let gone = json!({ "person": ANA, "server": 3 });
+        guests(&other, "withdraw", gone.clone()).await;
+        assert_eq!(web("invitations", &ana, json!({})).await.1["invitations"][0]["may"], json!(["power", "console"]));
+        guests(&pc, "withdraw", gone).await;
+        assert_eq!(web("badge", &ana, json!({ "id": id, "key": device })).await.0, 404);
+        assert_eq!(web("leave", &ana, json!({})).await.0, 200);
+        assert_eq!(web("invitations", &ana, json!({})).await.0, 401);
+    }
+
+    #[test]
+    fn sessions_and_invitations_run_out() {
+        let mut s = Store::in_memory();
+        let day = 86400;
+        let token = s.open_session("1", "ana", 0).unwrap().unwrap();
+        assert!(s.session(&token, 80 * day).unwrap().is_some());
+        assert!(s.session(&token, 160 * day).unwrap().is_some(), "using it keeps it");
+        assert!(s.session(&token, 260 * day).unwrap().is_none());
+        for n in 0..12 {
+            s.open_session("2", "leo", n).unwrap();
+        }
+        assert!(s.session(&token, 0).unwrap().is_some(), "only their own go");
+        s.register_with_discord("pc", "PC", "owner", ("9", "Owner"), &[], 0).unwrap();
+        let mut invite = guests::Invite {
+            person: "1".into(),
+            server: 1,
+            name: "a".into(),
+            kind: "Paper".into(),
+            may: vec![],
+            until: Some(50),
+            room: "r".into(),
+            pc: "k".into(),
+        };
+        s.invite("pc", &invite, 0).unwrap();
+        assert_eq!((s.received("1", 49).unwrap().len(), s.received("1", 50).unwrap().len()), (1, 0));
+        let id = s.received("1", 0).unwrap()[0].id.clone();
+        let ana = guests::Session { person: "1".into(), name: "ana".into() };
+        s.reply(&ana, &id, true).unwrap();
+        assert!(s.room_for("1", &id, 50).is_err());
+        s.reply(&ana, &id, false).unwrap();
+        assert!(s.received("1", 0).unwrap().is_empty());
+        invite.until = None;
+        s.invite("pc", &invite, 1).unwrap();
+        assert!(!s.received("1", 1).unwrap()[0].accepted, "asks again");
+        s.delete("pc", 1).unwrap();
+        assert!(s.received("1", 1).unwrap().is_empty());
     }
 }
