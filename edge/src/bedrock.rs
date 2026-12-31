@@ -220,6 +220,12 @@ async fn signal(shared: &Shared, mut s: impl AsyncRead + AsyncWrite + Unpin, fro
     }
 }
 
+/// What follows the path of the game. It also tells its version, platform and
+/// so on after a `?`, which servers do not need to answer.
+fn join_path(path: &str) -> Option<&str> {
+    path.split_once('?').map_or(path, |(path, _)| path).strip_prefix("/v1/join")
+}
+
 /// The player's id travels on to the server inside a request line.
 pub fn is_id(id: &str) -> bool {
     (1..=64).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
@@ -227,7 +233,7 @@ pub fn is_id(id: &str) -> bool {
 
 async fn answer(shared: &Shared, method: &str, path: &str, host: &str, body: String, from: IpAddr) -> Result<Reply> {
     let (name, agent) = shared.find(host).with_context(|| format!("nobody at .{}", names::DOMAIN))?;
-    let (open, join) = match (method, path.strip_prefix("/v1/join").context("not the game")?) {
+    let (open, join) = match (method, join_path(path).context("not the game")?) {
         ("GET", "") => (Open::BedrockStatus { name }, false),
         ("POST", rest) => {
             let id = rest.strip_prefix('/').filter(|id| is_id(id)).context("no id")?.to_string();
@@ -242,4 +248,17 @@ async fn answer(shared: &Shared, method: &str, path: &str, host: &str, body: Str
         reply.body = shared.game.expect(&agent, &reply.body)?;
     }
     Ok(reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::join_path;
+
+    #[test]
+    fn the_game_may_say_more_after_the_path() {
+        assert_eq!(join_path("/v1/join"), Some(""));
+        assert_eq!(join_path("/v1/join?version=1.26.70&protocol=2259&id=4572"), Some(""));
+        assert_eq!(join_path("/v1/join/4572?version=1.26.70"), Some("/4572"));
+        assert_eq!(join_path("/v2/join"), None);
+    }
 }
