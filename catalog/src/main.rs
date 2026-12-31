@@ -27,6 +27,9 @@ const PER_DEVICE: u32 = 240;
 const DOWNLOADS_PER_DEVICE: u32 = 60;
 /// CurseForge does not go further in a search.
 const MOST_RESULTS: u32 = 10_000;
+/// The two games of CurseForge that are Minecraft.
+const JAVA: u32 = 432;
+const BEDROCK: u32 = 78022;
 /// Downloads being sent from CurseForge at once.
 const DOWNLOADS: usize = 8;
 
@@ -633,10 +636,15 @@ struct SearchRequest {
 }
 
 async fn do_search(app: &App, request: SearchRequest) -> Result<Value, Response> {
-    let class_id = match request.kind.as_str() {
-        "mod" => 6,
-        "modpack" => 4471,
-        "plugin" => 5,
+    let (game_id, class_id) = match request.kind.as_str() {
+        "mod" => (JAVA, 6),
+        "modpack" => (JAVA, 4471),
+        "plugin" => (JAVA, 5),
+        "world" => (JAVA, 17),
+        "datapack" => (JAVA, 6945),
+        "bedrock-addon" => (BEDROCK, 4984),
+        "bedrock-texture" => (BEDROCK, 6929),
+        "bedrock-world" => (BEDROCK, 6913),
         _ => return Err(invalid()),
     };
     let sort_field = match request.sort.as_deref().unwrap_or("relevance") {
@@ -659,7 +667,7 @@ async fn do_search(app: &App, request: SearchRequest) -> Result<Value, Response>
         }
     }
     let mut query: Vec<(&str, String)> = vec![
-        ("gameId", "432".into()),
+        ("gameId", game_id.to_string()),
         ("classId", class_id.to_string()),
         ("sortField", sort_field.to_string()),
         ("sortOrder", "desc".into()),
@@ -1335,13 +1343,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn each_kind_is_looked_for_in_its_game() {
+        let (base, fake) = fake_upstream().await;
+        let app = app_at(&base, false);
+        let k = key();
+        for (kind, game, class) in [
+            ("world", 432, 17),
+            ("datapack", 432, 6945),
+            ("bedrock-addon", 78022, 4984),
+            ("bedrock-texture", 78022, 6929),
+            ("bedrock-world", 78022, 6913),
+        ] {
+            let body = json!({ "kind": kind, "limit": 10, "offset": 0 }).to_string();
+            let (status, _) = call(&app, &k, "POST", "/v1/curseforge/search", &body, keys::now()).await;
+            assert_eq!(status, 200, "{kind}");
+            let query = lock(&fake.seen).last().unwrap().query.clone();
+            assert!(query.contains(&format!("gameId={game}&classId={class}&")), "{query}");
+        }
+    }
+
+    #[tokio::test]
     async fn search_refuses_bad_requests() {
         let (base, _) = fake_upstream().await;
         let app = app_at(&base, false);
         let k = key();
         let now = keys::now();
         for body in [
-            json!({ "kind": "datapack", "query": "x", "limit": 10, "offset": 0 }),
+            json!({ "kind": "skin", "query": "x", "limit": 10, "offset": 0 }),
             json!({ "kind": "mod", "query": "x", "limit": 51, "offset": 0 }),
             json!({ "kind": "mod", "query": "x", "limit": 10, "offset": 9995 }),
             json!({ "kind": "mod", "query": "x", "sort": "random", "limit": 10, "offset": 0 }),
