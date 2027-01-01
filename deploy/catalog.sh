@@ -45,6 +45,13 @@ server {
         proxy_read_timeout 60s;
         proxy_send_timeout 60s;
     }
+    # What Fogat itself downloads: each version has its folder and never changes
+    location ^~ /files/ {
+        alias /opt/fogat/files/;
+        default_type text/plain;
+        add_header Cache-Control "public, max-age=31536000, immutable";
+        add_header X-Content-Type-Options nosniff;
+    }
     # Files are streamed for as long as a large modpack takes
     location /v1/curseforge/download/ {
         proxy_pass http://127.0.0.1:7482;
@@ -56,6 +63,7 @@ server {
     }
 }
 N
+install -d -m 755 /opt/fogat/files
 ln -sf "$SITE" /etc/nginx/sites-enabled/
 if ! nginx -t -q; then rm -f "/etc/nginx/sites-enabled/$HOST.conf"; echo "nginx does not accept it; it was taken out."; exit 1; fi
 systemctl reload nginx
