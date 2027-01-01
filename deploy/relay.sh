@@ -27,7 +27,7 @@ server {
     root /opt/fogat/www;
     types {
         text/html html; text/css css; text/javascript js; application/wasm wasm;
-        application/manifest+json webmanifest; image/png png; image/x-icon ico;
+        application/manifest+json webmanifest; image/png png; image/x-icon ico; application/json json;
     }
     # Only its own code runs, and it only talks to this server
     add_header Content-Security-Policy "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://cdn.modrinth.com https://soulshale.org; connect-src 'self' wss://$HOST; manifest-src 'self'; worker-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'" always;
