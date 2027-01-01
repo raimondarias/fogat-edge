@@ -503,6 +503,17 @@ fn act(app: &App, who: &str, ip: &str, method: &Method, path: &str, body: &[u8])
             store().withdraw(who, &w.person, w.server).map_err(why)?;
             extra.insert("guests".into(), json!(store().sent(who).map_err(why)?));
         }
+        // The phone app has both sides: with its account it also opens what others share with it
+        ("POST", "/v1/guests/session") => {
+            if !app.allow("enter", ip, 40, QUARTER) || !app.allow("enter", who, 20, QUARTER) {
+                return Err(slow());
+            }
+            let (person, name) = store().person_of(who).map_err(why)?;
+            let token = store().open_session(&person, &name, now).map_err(why)?.ok_or_else(broken)?;
+            extra.insert("session".into(), json!(token));
+            extra.insert("person".into(), json!(person));
+            extra.insert("name".into(), json!(name));
+        }
         ("POST", "/v1/guests/list") => {
             extra.insert("guests".into(), json!(store().sent(who).map_err(why)?));
         }
@@ -1038,6 +1049,18 @@ mod tests {
             let (s, v) = send(&b, "login", json!({ "username": "ana", "password": password })).await;
             assert_eq!((s, v["error"].as_str()), (403, Some("credentials")));
         }
+
+        // The same account opens what others share with that Discord, and nothing without it
+        let session = |k| {
+            let app = app.clone();
+            async move { call(&app, k, "POST", "/v1/guests/session", "{}", t).await }
+        };
+        let (s, v) = session(&a).await;
+        assert_eq!((s, v["person"].as_str(), v["name"].as_str()), (200, Some("77"), Some("Ana.Lopez")));
+        let opened = lock(&app.store).session(v["session"].as_str().unwrap(), t).unwrap().unwrap();
+        assert_eq!(opened.person, "77");
+        let (s, v) = session(&b).await;
+        assert_eq!((s, v["error"].as_str()), (409, Some("discord-needed")));
 
         // Another PC comes in with the same Discord
         let (s, v) = send(&b, "discord-enter", json!({ "ticket": trip(&b, "77").await })).await;

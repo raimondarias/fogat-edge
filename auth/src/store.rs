@@ -431,6 +431,15 @@ impl Store {
         Ok(self.0.query_row("SELECT discord FROM accounts WHERE id = ?1", [id], |r| r.get(0))?)
     }
 
+    /// Who the account of a device is on Discord, and how they are called there.
+    pub fn person_of(&self, device: &str) -> Done<(String, String)> {
+        let id = account_of(&self.0, device)?.ok_or(Problem::NoDiscord)?;
+        let found = self.0.query_row("SELECT discord, discord_name FROM accounts WHERE id = ?1", [id], |r| {
+            Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        found.0.map(|person| (person, found.1.unwrap_or_default())).ok_or(Problem::NoDiscord)
+    }
+
     pub fn link_discord(&mut self, device: &str, discord: &str, name: &str) -> Done {
         let t = self.0.transaction()?;
         let id = account_of(&t, device)?.ok_or(Problem::NoAccount)?;
