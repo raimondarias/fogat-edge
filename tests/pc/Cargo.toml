@@ -3,6 +3,7 @@ name = "pc"
 version = "0.1.0"
 edition = "2021"
 publish = false
+default-run = "pc"
 license = "GPL-3.0-only"
 
 [workspace]

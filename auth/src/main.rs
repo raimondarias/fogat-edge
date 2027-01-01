@@ -257,6 +257,15 @@ struct FromBrowser {
     key: String,
 }
 
+/// The names a device gives to its servers, with what each server is called.
+#[derive(Deserialize)]
+struct Holding {
+    label: String,
+    have: std::collections::BTreeMap<String, String>,
+    /// The one a person has just given to a server there.
+    take: Option<String>,
+}
+
 /// Extra things an answer may carry, besides the pass.
 type Extra = serde_json::Map<String, serde_json::Value>;
 type Outcome = Result<Extra, Response>;
@@ -295,9 +304,14 @@ fn hidden_char(c: char) -> bool {
         )
 }
 
-fn label(text: &str) -> String {
+fn shown(text: &str) -> String {
     let t: String = text.chars().filter(|c| !hidden_char(*c)).take(40).collect();
-    if t.trim().is_empty() { "PC".into() } else { t.trim().into() }
+    t.trim().into()
+}
+
+fn label(text: &str) -> String {
+    let t = shown(text);
+    if t.is_empty() { "PC".into() } else { t }
 }
 
 /// Same shape as an address, without its reserved words.
@@ -343,6 +357,17 @@ fn act(app: &App, who: &str, ip: &str, method: &Method, path: &str, body: &[u8])
             } else {
                 store().release(who, &parse::<Release>(body)?.name, now).map_err(why)?;
             }
+        }
+        ("POST", "/v1/holders") => {
+            if !app.allow("holders", ip, 2000, DAY) || !app.allow("holders", who, 800, DAY) {
+                return Err(slow());
+            }
+            let h: Holding = parse(body)?;
+            if h.have.len() > names::PER_ACCOUNT {
+                return Err(no(StatusCode::BAD_REQUEST, "request"));
+            }
+            let have: Vec<_> = h.have.into_iter().map(|(name, server)| (name, shown(&server))).collect();
+            store().hold(who, &label(&h.label), &have, h.take.as_deref()).map_err(why)?;
         }
         (_, "/v1/ports") => {
             if !app.allow("ports", ip, 60, DAY) || !app.allow("ports", who, 40, DAY) {
@@ -643,20 +668,30 @@ async fn handle(State(app): State<Arc<App>>, method: Method, uri: Uri, headers: 
         };
         // Every answer brings a fresh pass with the names as they are now
         let now = keys::now();
-        let (mine, account, ports) = {
+        let (mine, account, ports, holders, limit) = {
             let store = lock(&app.store);
-            match (store.of(&who, now), store.account(&who, now), store.ports(&who)) {
-                (Ok(m), Ok(a), Ok(p)) => (m, a, p),
-                (Err(p), ..) | (_, Err(p), _) | (.., Err(p)) => return why(p),
+            let all = || {
+                let (mine, account) = (store.of(&who, now)?, store.account(&who, now)?);
+                Ok((mine, account, store.ports(&who)?, store.holders(&who)?, store.limit_of(&who)?))
+            };
+            match all() {
+                Ok(all) => all,
+                Err(p) => return why(p),
             }
         };
         let expires = now + PASS_SECONDS;
+        let holder = |name: &str| {
+            let h = holders.iter().find(|h| h.name == name)?;
+            Some(json!({ "here": h.device == who, "device": h.label, "server": h.server }))
+        };
+        let shown: Vec<_> =
+            mine.iter().map(|(name, region)| json!({ "name": name, "region": region, "holder": holder(name) })).collect();
         let pass = keys::Pass { device: who, names: mine.iter().map(|n| n.0.clone()).collect(), ports: ports.clone(), expires };
         let Some(pass) = pass.seal(&app.issuer) else { return broken() };
-        let mine: Vec<_> = mine.into_iter().map(|(name, region)| json!({ "name": name, "region": region })).collect();
         answer.insert("pass".into(), json!(pass));
         answer.insert("expires".into(), json!(expires));
-        answer.insert("names".into(), json!(mine));
+        answer.insert("names".into(), json!(shown));
+        answer.insert("limit".into(), json!(limit));
         answer.insert("ports".into(), json!(ports));
         answer.insert("regions".into(), json!(app.regions));
         answer.insert("account".into(), json!(account));
@@ -759,6 +794,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/discord", get(returned))
         .route("/v1/pass", axum::routing::post(handle))
         .route("/v1/names", axum::routing::post(handle).delete(handle))
+        .route("/v1/holders", axum::routing::post(handle))
         .route("/v1/ports", axum::routing::post(handle).delete(handle))
         .route("/v1/account/{what}", axum::routing::post(handle))
         .route("/v1/guests/{what}", axum::routing::post(handle))

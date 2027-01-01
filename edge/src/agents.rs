@@ -136,7 +136,7 @@ async fn serve(shared: &Arc<Shared>, agent: &Arc<Agent>) -> Result<()> {
                 ToEdge::Hello { .. } => bail!("greeted twice"),
             }
             active.retain(|n| pass.names.contains(n));
-            active.truncate(names::PER_DEVICE);
+            active.truncate(names::PER_ACCOUNT);
             // Only its own, and one kind of opening for each
             let mut seen = HashSet::new();
             openings.retain(|o: &ports::Opening| {

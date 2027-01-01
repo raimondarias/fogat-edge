@@ -82,6 +82,15 @@ pub struct Account {
     pub waiting: Vec<Waiting>,
 }
 
+/// The server a name leads to now, and the device it is on.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Holder {
+    pub name: String,
+    pub device: String,
+    pub label: String,
+    pub server: String,
+}
+
 pub struct Store(pub(crate) Connection);
 
 fn account_of(c: &Connection, device: &str) -> Done<Option<i64>> {
@@ -107,7 +116,13 @@ fn free(c: &Connection, owner: &str, name: &str, now: u64) -> Done {
         return Err(Problem::NotYours);
     }
     c.execute("DELETE FROM ports WHERE name = ?1", [name])?;
+    c.execute("DELETE FROM holders WHERE name = ?1", [name])?;
     Ok(())
+}
+
+/// How many names an owner may have.
+fn limit(owner: &str) -> usize {
+    if owner.starts_with("a:") { names::PER_ACCOUNT } else { names::PER_DEVICE }
 }
 
 fn ports_of(c: &Connection, name: &str) -> Done<Vec<u16>> {
@@ -133,7 +148,7 @@ fn link(t: &Transaction, account: i64, device: &str, label: &str, now: u64) -> D
         None => {}
     }
     let (from, to) = (format!("d:{device}"), format!("a:{account}"));
-    if count(t, &from)? + count(t, &to)? > names::PER_DEVICE {
+    if count(t, &from)? + count(t, &to)? > names::PER_ACCOUNT {
         return Err(Problem::Merge);
     }
     t.execute("UPDATE names SET owner = ?2 WHERE owner = ?1", [from, to])?;
@@ -222,6 +237,11 @@ impl Store {
                  name TEXT NOT NULL
              ) STRICT;
              CREATE INDEX IF NOT EXISTS ports_name ON ports (name);
+             CREATE TABLE IF NOT EXISTS holders (
+                 name TEXT PRIMARY KEY,
+                 device TEXT NOT NULL,
+                 server TEXT NOT NULL
+             ) STRICT;
              CREATE TABLE IF NOT EXISTS accounts (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  username TEXT NOT NULL UNIQUE,
@@ -296,13 +316,14 @@ impl Store {
             }
             if other != me {
                 t.execute("DELETE FROM ports WHERE name = ?1", [name])?;
+                t.execute("DELETE FROM holders WHERE name = ?1", [name])?;
             }
         }
         t.execute(
             "INSERT OR REPLACE INTO names (name, owner, region, used, freed) VALUES (?1, ?2, ?3, ?4, NULL)",
             params![name, me, region, now as i64],
         )?;
-        if count(&t, &me)? > names::PER_DEVICE {
+        if count(&t, &me)? > limit(&me) {
             return Err(Problem::Limit); // the transaction is undone
         }
         let room = ports::PER_NAME.saturating_sub(ports_of(&t, name)?.len());
@@ -314,6 +335,50 @@ impl Store {
 
     pub fn release(&mut self, device: &str, name: &str, now: u64) -> Done {
         free(&self.0, &owner(&self.0, device)?, name, now)
+    }
+
+    pub fn limit_of(&self, device: &str) -> Done<usize> {
+        Ok(limit(&owner(&self.0, device)?))
+    }
+
+    /// The names a device gives to its servers, all of them. One that another
+    /// device has stays there, unless it is the one being taken.
+    pub fn hold(&mut self, device: &str, label: &str, have: &[(String, String)], take: Option<&str>) -> Done {
+        let t = self.0.transaction()?;
+        t.execute("UPDATE devices SET label = ?2 WHERE device = ?1 AND label <> ?2", [device, label])?;
+        let busy: std::collections::HashSet<String> =
+            Self::holders_in(&t, device)?.into_iter().filter(|h| h.device != device).map(|h| h.name).collect();
+        t.execute("DELETE FROM holders WHERE device = ?1", [device])?;
+        for (name, server) in have {
+            if busy.contains(name) && take != Some(name) {
+                continue;
+            }
+            match mine(&t, device, name) {
+                Ok(()) => {}
+                Err(Problem::NotYours) => continue,
+                Err(e) => return Err(e),
+            }
+            t.execute("INSERT OR REPLACE INTO holders VALUES (?1, ?2, ?3)", [name, device, server])?;
+        }
+        Ok(t.commit()?)
+    }
+
+    /// Who has each of the names this device may use.
+    pub fn holders(&self, device: &str) -> Done<Vec<Holder>> {
+        Self::holders_in(&self.0, device)
+    }
+
+    fn holders_in(c: &Connection, device: &str) -> Done<Vec<Holder>> {
+        // One that left the account has nothing any more
+        let mut q = c.prepare(
+            "SELECT h.name, h.device, coalesce(d.label, ''), h.server
+             FROM holders h JOIN names n ON n.name = h.name LEFT JOIN devices d ON d.device = h.device
+             WHERE n.owner = ?1 AND n.freed IS NULL AND n.owner = coalesce('a:' || d.account, 'd:' || h.device)",
+        )?;
+        let rows = q.query_map([owner(c, device)?], |r| {
+            Ok(Holder { name: r.get(0)?, device: r.get(1)?, label: r.get(2)?, server: r.get(3)? })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// The ports of the names this PC may use.
@@ -602,6 +667,61 @@ mod tests {
     }
 
     #[test]
+    fn a_name_is_on_one_device_at_a_time() {
+        let mut s = Store::in_memory();
+        let have = |all: &[(&str, &str)]| all.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect::<Vec<_>>();
+        let on = |s: &Store, d: &str| {
+            let mut all: Vec<_> = s.holders(d).unwrap().into_iter().map(|h| (h.name, h.device, h.label, h.server)).collect();
+            all.sort();
+            all
+        };
+        let row = |n: &str, d: &str, l: &str, v: &str| (n.to_string(), d.to_string(), l.to_string(), v.to_string());
+        s.claim("pc", "uno", "mia", None, 0).unwrap();
+        s.hold("pc", "macOS", &have(&[("uno", "Survival"), ("ajeno", "x")]), None).unwrap();
+        assert_eq!(on(&s, "pc"), [row("uno", "pc", "", "Survival")]);
+        s.register("pc", "macOS", "ana", "h", &[], 1).unwrap();
+        s.login("phone", "Linux", "ana", 1).unwrap();
+        s.claim("phone", "dos", "mia", None, 1).unwrap();
+        // Saying it again is not taking it
+        s.hold("phone", "Android", &have(&[("uno", "Leaf"), ("dos", "Leaf")]), None).unwrap();
+        let first = [row("dos", "phone", "Android", "Leaf"), row("uno", "pc", "macOS", "Survival")];
+        assert_eq!(on(&s, "phone"), first);
+        assert_eq!(on(&s, "pc"), first);
+        s.hold("phone", "Android", &have(&[("uno", "Leaf")]), Some("uno")).unwrap();
+        assert_eq!(on(&s, "pc"), [row("uno", "phone", "Android", "Leaf")]);
+        // And the one that lost it cannot bring it back by itself
+        s.hold("pc", "macOS", &have(&[("uno", "Survival")]), None).unwrap();
+        assert_eq!(on(&s, "pc"), [row("uno", "phone", "Android", "Leaf")]);
+        // Nobody else sees them
+        s.login("other", "Windows", "ana", 1).unwrap();
+        s.unlink("pc", "other").unwrap();
+        assert!(on(&s, "other").is_empty());
+        // Out of the account, it holds nothing
+        s.unlink("pc", "phone").unwrap();
+        assert!(on(&s, "pc").is_empty());
+        s.hold("pc", "macOS", &have(&[("uno", "Survival")]), None).unwrap();
+        assert_eq!(on(&s, "pc"), [row("uno", "pc", "macOS", "Survival")]);
+        s.release("pc", "uno", 2).unwrap();
+        assert!(on(&s, "pc").is_empty());
+    }
+
+    #[test]
+    fn an_account_has_more_names() {
+        let mut s = Store::in_memory();
+        for n in ["uno", "dos", "tres"] {
+            s.claim("a", n, "mia", None, 0).unwrap();
+        }
+        assert!(matches!(s.claim("a", "cuatro", "mia", None, 0), Err(Problem::Limit)));
+        assert_eq!(s.limit_of("a").unwrap(), 3);
+        s.register("a", "PC", "ana", "h", &[], 1).unwrap();
+        for n in ["cuatro", "cinco", "seis"] {
+            s.claim("a", n, "mia", None, 1).unwrap();
+        }
+        assert!(matches!(s.claim("a", "siete", "mia", None, 1), Err(Problem::Limit)));
+        assert_eq!(s.limit_of("a").unwrap(), 6);
+    }
+
+    #[test]
     fn full_and_abandoned_ports() {
         let mut s = Store::in_memory();
         s.claim("a", "uno", "mia", None, 0).unwrap();
@@ -644,7 +764,10 @@ mod tests {
         s.login("new", "PC", "ana", 0).unwrap();
         assert_eq!((mine(&s, "new"), mine(&s, "old")), (vec!["casa".to_string(), "otra".into()], vec!["casa".into(), "otra".into()]));
 
-        for n in ["r1x", "r2x"] {
+        for n in ["a1x", "a2x"] {
+            s.claim("new", n, "mia", None, 0).unwrap();
+        }
+        for n in ["r1x", "r2x", "r3x"] {
             s.claim("full", n, "mia", None, 0).unwrap();
         }
         assert!(matches!(s.login("full", "PC", "ana", 0), Err(Problem::Merge)));
