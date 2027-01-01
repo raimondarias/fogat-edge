@@ -237,6 +237,12 @@ struct Withdrawal {
     server: i64,
 }
 
+/// A link that its PC takes back.
+#[derive(Deserialize)]
+struct Dropped {
+    digest: String,
+}
+
 /// What a browser sends. Each request uses some of it.
 #[derive(Deserialize)]
 struct FromBrowser {
@@ -255,6 +261,9 @@ struct FromBrowser {
     /// The public key it made for that PC.
     #[serde(default)]
     key: String,
+    /// What it says of the link it opened.
+    #[serde(default)]
+    word: String,
 }
 
 /// The names a device gives to its servers, with what each server is called.
@@ -523,6 +532,17 @@ fn act(app: &App, who: &str, ip: &str, method: &Method, path: &str, body: &[u8])
             store().invite(who, &invite, now).map_err(why)?;
             extra.insert("guests".into(), json!(store().sent(who).map_err(why)?));
         }
+        ("POST", "/v1/guests/link") => {
+            let link: guests::Link = parse(body)?;
+            if !link.is_sane(now) {
+                return Err(no(StatusCode::BAD_REQUEST, "request"));
+            }
+            if !app.allow("invites", ip, 120, DAY) || !app.allow("invites", who, 60, DAY) {
+                return Err(slow());
+            }
+            store().add_link(who, &link, now).map_err(why)?;
+        }
+        ("POST", "/v1/guests/unlink") => store().drop_link(who, &parse::<Dropped>(body)?.digest).map_err(why)?,
         ("POST", "/v1/guests/withdraw") => {
             let w: Withdrawal = parse(body)?;
             store().withdraw(who, &w.person, w.server).map_err(why)?;
@@ -576,11 +596,24 @@ fn browse(app: &App, ip: &str, token: &str, path: &str, body: &[u8]) -> Result<s
             let token = store().open_session(&person.id, &person.name, now).map_err(why)?.ok_or_else(broken)?;
             return Ok(json!({ "session": token, "name": person.name, "person": person.id }));
         }
+        "/v1/web/offer" => {
+            if !app.allow("links", ip, 60, QUARTER) {
+                return Err(slow());
+            }
+            return Ok(json!(store().offer(&b.word, now).map_err(why)?));
+        }
         _ => {}
     }
     let me = store().session(token, now).map_err(why)?.ok_or_else(|| no(StatusCode::UNAUTHORIZED, "session"))?;
+    let mut taken = None;
     match path {
         "/v1/web/invitations" => {}
+        "/v1/web/take" => {
+            if !app.allow("links", ip, 60, QUARTER) {
+                return Err(slow());
+            }
+            taken = Some(store().take_link(&me, &b.word, now).map_err(why)?);
+        }
         "/v1/web/answer" => store().reply(&me, &b.id, b.accept).map_err(why)?,
         "/v1/web/badge" => {
             if !app.allow("badge", &me.person, 60, QUARTER) {
@@ -600,7 +633,7 @@ fn browse(app: &App, ip: &str, token: &str, path: &str, body: &[u8]) -> Result<s
         _ => return Err(no(StatusCode::NOT_FOUND, "request")),
     }
     let all = store().received(&me.person, now).map_err(why)?;
-    Ok(json!({ "person": me.person, "name": me.name, "invitations": all }))
+    Ok(json!({ "person": me.person, "name": me.name, "invitations": all, "taken": taken }))
 }
 
 /// Only the page of the guests may read the answers.
@@ -1220,8 +1253,67 @@ mod tests {
         assert_eq!(web("invitations", &ana, json!({})).await.1["invitations"][0]["may"], json!(["power", "console"]));
         guests(&pc, "withdraw", gone).await;
         assert_eq!(web("badge", &ana, json!({ "id": id, "key": device })).await.0, 404);
+        // By link: seen without signing in, and taken with it
+        let word = fogat_protocol::guests::link_word("a secret");
+        let digest = fogat_protocol::guests::link_digest(&word);
+        let mut link = invite("", json!(["files"]));
+        link["digest"] = json!(digest);
+        assert_eq!(guests(&pc, "invite", link.clone()).await.0, 400, "an invitation is for somebody");
+        link["expires"] = json!(t + 90 * DAY);
+        assert_eq!(guests(&pc, "link", link.clone()).await.0, 400, "too long");
+        link["expires"] = json!(t + DAY);
+        assert_eq!(guests(&pc, "link", link).await.0, 200);
+        assert_eq!(web("offer", "", json!({ "word": word })).await.1["host"], "Owner");
+        assert_eq!(web("take", "", json!({ "word": word })).await.0, 401);
+        let (s, v) = web("take", &ana, json!({ "word": word })).await;
+        assert_eq!((s, v["taken"].clone(), v["invitations"][0]["accepted"].as_bool()), (200, v["invitations"][0]["id"].clone(), Some(true)));
+        assert_eq!(web("take", &eva, json!({ "word": word })).await.0, 404);
         assert_eq!(web("leave", &ana, json!({})).await.0, 200);
         assert_eq!(web("invitations", &ana, json!({})).await.0, 401);
+    }
+
+    #[test]
+    fn a_link_is_for_the_first_who_takes_it() {
+        let secret = fogat_protocol::guests::new_link().unwrap();
+        let word = fogat_protocol::guests::link_word(&secret);
+        let digest = fogat_protocol::guests::link_digest(&word);
+        let mut s = Store::in_memory();
+        let pc = key().public();
+        let made = json!({
+            "digest": digest, "expires": 100, "server": 1, "name": "Survival", "kind": "Paper", "may": ["power"],
+            "until": null, "room": fogat_protocol::relay::room_of(&pc), "pc": pc,
+        });
+        let link: guests::Link = serde_json::from_value(made).unwrap();
+        assert!(link.is_sane(0) && !link.is_sane(100));
+        assert!(!link.invite.is_sane(0), "without a person it is not one of the others");
+        assert!(matches!(s.add_link("pc", &link, 0), Err(Problem::NoDiscord)));
+        s.register_with_discord("pc", "PC", "owner", ("9", "Owner"), &[], 0).unwrap();
+        s.add_link("pc", &link, 0).unwrap();
+        let who = |person: &str| guests::Session { person: person.into(), name: format!("name {person}") };
+        // The whole link says nothing here: only the word made from it
+        assert!(s.offer(&secret, 1).is_err() && s.offer(&digest, 1).is_err());
+        let offer = s.offer(&word, 1).unwrap();
+        assert_eq!((offer.host.as_str(), offer.name.as_str(), offer.may), ("Owner", "Survival", vec!["power".to_string()]));
+        assert!(s.offer(&word, 100).is_err() && s.take_link(&who("1"), &word, 100).is_err(), "it runs out");
+        assert!(matches!(s.take_link(&who("9"), &word, 1), Err(Problem::Yourself)));
+        let id = s.take_link(&who("1"), &word, 1).unwrap();
+        assert_eq!(s.take_link(&who("1"), &word, 2).unwrap(), id, "the answer may have been lost");
+        assert!(s.take_link(&who("2"), &word, 2).is_err() && s.offer(&word, 2).is_err());
+        assert!(s.received("1", 2).unwrap()[0].accepted && s.room_for("1", &id, 2).is_ok());
+        let sent = s.sent("pc").unwrap();
+        assert_eq!((sent[0].link.as_deref(), sent[0].name.as_deref()), (Some(digest.as_str()), Some("name 1")));
+        // Whoever is put out does not come back with the same link
+        s.withdraw("pc", "1", 1).unwrap();
+        assert!(s.take_link(&who("1"), &word, 3).is_err());
+        // Only its own PC takes it back
+        s.add_link("pc", &link, 3).unwrap();
+        s.drop_link("other", &digest).unwrap();
+        assert!(s.offer(&word, 4).is_ok());
+        s.drop_link("pc", &digest).unwrap();
+        assert!(s.offer(&word, 4).is_err());
+        s.add_link("pc", &link, 3).unwrap();
+        s.delete("pc", 4).unwrap();
+        assert!(s.offer(&word, 4).is_err());
     }
 
     #[test]

@@ -620,6 +620,7 @@ impl Store {
             return Err(Problem::NotYours);
         }
         self.0.execute("DELETE FROM invitations WHERE device = ?1", [which])?;
+        self.0.execute("DELETE FROM links WHERE device = ?1", [which])?;
         Ok(())
     }
 
@@ -628,6 +629,7 @@ impl Store {
         let id = account_of(&t, device)?.ok_or(Problem::NoAccount)?;
         t.execute("UPDATE names SET freed = ?2 WHERE owner = ?1 AND freed IS NULL", params![format!("a:{id}"), now as i64])?;
         t.execute("DELETE FROM invitations WHERE device IN (SELECT device FROM devices WHERE account = ?1)", [id])?;
+        t.execute("DELETE FROM links WHERE device IN (SELECT device FROM devices WHERE account = ?1)", [id])?;
         t.execute("DELETE FROM accounts WHERE id = ?1", [id])?;
         Ok(t.commit()?)
     }
