@@ -1,0 +1,10 @@
+[Unit]
+Description=Every day, the lists of plugins for Altay and Endstone
+
+[Timer]
+OnCalendar=*-*-* 06:00:00 UTC
+RandomizedDelaySec=30min
+Persistent=yes
+
+[Install]
+WantedBy=timers.target
